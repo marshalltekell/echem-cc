@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "echem-cc"
+version = "0.1.0"
+description = "Electrochemical carbon capture process models built on IDAES"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "Marshall Tekell" }]
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "idaes-pse>=2.14",
+    "matplotlib>=3.11.2",
+    "numpy>=2.4.6",
+    "pandas>=3.1.2",
+    "pyomo>=6.11",
+    "scipy>=1.17.1",
+]
+
+[project.optional-dependencies]
+gui = [
+    "pyqtgraph>=0.14.0",
+    "pyside6>=6.12.1",
+]
+ui = [
+    "idaes-connectivity>=0.1.0",
+    "idaes-ui>=0.25.10",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]
+docs = [
+    "sphinx>=9.0.4",
+    "sphinx-rtd-theme>=3.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["example_repos", "literature"]
