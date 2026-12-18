@@ -1,0 +1,23 @@
+Parameter,Value,Units,Description (no commas)
+mw_N2,0.02801,kg mol-1,N2 molar mass
+mw_O2,0.032,kg mol-1,O2 molar mass
+mw_CO2,0.04401,kg mol-1,CO2 molar mass
+mw_H2O,0.01802,kg mol-1,H2O molar mass
+mu0_g,1.856E-05,Pa s,mu_g Sutherland (air) at 300 K (CRC 6-241 fit)
+S_g,119.1,K,mu_g Sutherland constant
+D20_CO2_g,1.60E-05,m2 s-1,D_CO2_g at 293.15 K and 1 atm (CO2-air; CRC 6-259)
+m_CO2_g,1.883,-,D_CO2_g exponent: (T / 293.15 K)^m
+D20_O2_g,2.02E-05,m2 s-1,D_O2_g at 293.15 K and 1 atm (N2-O2; CRC 6-259)
+m_O2_g,1.735,-,D_O2_g exponent
+cp1_N2,3.28,-,N2 ideal-gas cp / R constant term (Hilliard 1998)
+cp2_N2,0.593E-03,K-1,N2 ideal-gas cp / R T term
+cp3_N2,0.04E+05,K2,N2 ideal-gas cp / R T^-2 term
+cp1_O2,3.639,-,O2 ideal-gas cp / R constant term (Hilliard 1998)
+cp2_O2,0.506E-03,K-1,O2 ideal-gas cp / R T term
+cp3_O2,-0.227E+05,K2,O2 ideal-gas cp / R T^-2 term
+cp1_CO2,5.457,-,CO2 ideal-gas cp / R constant term (Hilliard 1998)
+cp2_CO2,1.045E-03,K-1,CO2 ideal-gas cp / R T term
+cp3_CO2,-1.157E+05,K2,CO2 ideal-gas cp / R T^-2 term
+cp1_H2O,3.47,-,H2O ideal-gas cp / R constant term (Hilliard 1998)
+cp2_H2O,1.45E-03,K-1,H2O ideal-gas cp / R T term
+cp3_H2O,0.121E+05,K2,H2O ideal-gas cp / R T^-2 term
