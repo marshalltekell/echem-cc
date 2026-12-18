@@ -1,0 +1,6 @@
+Parameter,Value,Units,Description (no commas)
+a,200,m2 m-3,Packing specific area from the manufacturer (Montz B1-200)
+alpha_pack,0.79,rad,Packing corrugation angle
+eps_pack,0.979,-,Packing void fraction
+C_h,0.547,-,Packing hydraulic area constant (Billet and Schultes 1999 Table 2)
+f_L_MIN,0.02,-,Lower limit of the calculated liquid holdup fraction

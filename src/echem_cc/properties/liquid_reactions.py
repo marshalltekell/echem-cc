@@ -98,6 +98,67 @@ def _conc_h2o(b: Any, T: Any) -> Any:
     return DensMolWater.return_expression(state, state.params.get_component(SOLVENT), T)
 
 
+def _stoich(b: Any, r_idx: str) -> list[tuple[str, str, int]]:
+    """Nonzero (phase, component, coefficient) of a rate reaction."""
+    return [
+        (p, j, nu)
+        for (r, p, j), nu in b.params.rate_reaction_stoichiometry.items()
+        if r == r_idx and nu != 0
+    ]
+
+
+def _sit_sums(b: Any, r_idx: str) -> tuple[Any, Any]:
+    """Sums of ν_ij ln γ_i over the reactants and over the products of a reaction (SIT = 1)."""
+    lg = b.state_ref.log_gamma_sit
+    stoich = _stoich(b, r_idx)
+    s_r = sum(-nu * lg[p, j] for p, j, nu in stoich if nu < 0)
+    s_p = sum(nu * lg[p, j] for p, j, nu in stoich if nu > 0)
+    return s_r, s_p
+
+
+def effective_rate_constant(b: Any, r_idx: str) -> Any:
+    r"""Return the effective forward rate constant k'_j,f of a rate reaction (§3.1.1).
+
+    With SIT = 0, k'_j,f = k_j,f. With SIT = 1:
+
+    .. math::
+
+       \ln k'_{j,f} = \ln k_{j,f} + \sum_{i\in R_j}\nu_{ij}\ln\gamma_i
+       - \ln\gamma_{\ddagger,j}, \qquad
+       \log_{10}\gamma_{\ddagger,j} = -z_{\ddagger,j}^2 D
+
+    capped smoothly at the diffusion limit if the reaction has ``k_D``; see
+    :class:`ReversibleMassAction`.
+
+    Parameters
+    ----------
+    b : ReactionBlockData
+        Reaction block of the liquid reaction package.
+    r_idx : str
+        Rate reaction name.
+
+    Returns
+    -------
+    pyomo expression
+        Effective forward rate constant, (m^3 mol^-1)^(n-1) s^-1 for forward order n.
+    """
+    k_f = b.k_rxn[r_idx]
+    state = b.state_ref
+    if not sit_enabled(state.params):
+        return k_f
+    rblock = getattr(b.params, "reaction_" + r_idx)
+    s_r, _ = _sit_sums(b, r_idx)
+    z_ts = sum(-nu * _charge(state, j) for _, j, nu in _stoich(b, r_idx) if nu < 0)
+    ln_g_ts = -LN10 * z_ts**2 * state.sit_dh
+    u_k = pyunits.get_units(k_f)
+    ln_kf = log(k_f / u_k)
+    ln_k = ln_kf + s_r - ln_g_ts
+    if hasattr(rblock, "k_D"):
+        ln_cap = smooth_max(ln_kf, log(rblock.k_D / u_k), CAP_EPS)
+        ln_k = smooth_min(ln_k, ln_cap, CAP_EPS)
+    return exp(ln_k) * u_k
+
+
 # -----------------------------------------------------------------------------
 # Rate constants
 class RateConstant:
@@ -386,35 +447,17 @@ class ReversibleMassAction:
         c = get_concentration_term(b, r_idx)
         fwd = 1
         bwd = 1
-        stoich = [
-            (p, j, nu)
-            for (r, p, j), nu in b.params.rate_reaction_stoichiometry.items()
-            if r == r_idx and nu != 0
-        ]
-        for p, j, nu in stoich:
+        for p, j, nu in _stoich(b, r_idx):
             term = c[p, j] if abs(nu) == 1 else c[p, j] ** abs(nu)
             if nu < 0:
                 fwd = fwd * term
             else:
                 bwd = bwd * term
         K0 = cls.k_eq(b, rblock, r_idx, T)
-        state = b.state_ref
-        if not sit_enabled(state.params):
+        if not sit_enabled(b.state_ref.params):
             return b.k_rxn[r_idx] * (fwd - bwd / K0)
-
-        lg = state.log_gamma_sit
-        s_r = sum(-nu * lg[p, j] for p, j, nu in stoich if nu < 0)
-        s_p = sum(nu * lg[p, j] for p, j, nu in stoich if nu > 0)
-        z_ts = sum(-nu * _charge(state, j) for _, j, nu in stoich if nu < 0)
-        ln_g_ts = -LN10 * z_ts**2 * state.sit_dh
-        k_f = b.k_rxn[r_idx]
-        u_k = pyunits.get_units(k_f)
-        ln_kf = log(k_f / u_k)
-        ln_k = ln_kf + s_r - ln_g_ts
-        if hasattr(rblock, "k_D"):
-            ln_cap = smooth_max(ln_kf, log(rblock.k_D / u_k), CAP_EPS)
-            ln_k = smooth_min(ln_k, ln_cap, CAP_EPS)
-        return exp(ln_k) * u_k * (fwd - bwd * exp(s_p - s_r) / K0)
+        s_r, s_p = _sit_sums(b, r_idx)
+        return effective_rate_constant(b, r_idx) * (fwd - bwd * exp(s_p - s_r) / K0)
 
 
 class KConstant(ReversibleMassAction):

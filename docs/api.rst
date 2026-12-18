@@ -21,3 +21,12 @@ Properties
 
 .. automodule:: echem_cc.properties.liquid_reactions
    :members:
+
+Mass transfer
+-------------
+
+.. automodule:: echem_cc.mass_transfer.packing
+   :members:
+
+.. automodule:: echem_cc.mass_transfer.enhancement
+   :members:
