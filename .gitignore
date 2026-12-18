@@ -1,5 +1,6 @@
 # Local reference material
 example_repos/
+.implementation/
 CLAUDE.md
 
 # Python
