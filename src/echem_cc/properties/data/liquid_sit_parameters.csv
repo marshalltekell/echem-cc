@@ -1,0 +1,22 @@
+Parameter,Value,Units,Description (no commas)
+SIT,0,-,Activity model: 0 = ideal (gamma = 1); 1 = SIT activity coefficients
+C_DH,1.8248E+06,L1/2 mol-1/2 K3/2,Debye-Hueckel slope constant: A = C_DH (eps_r T)-3/2
+a_eps,249.21,-,eps_r = a + b T + c T2 (CRC 6-220 Wohlfarth; 273-372 K)
+b_eps,-0.79069,K-1,eps_r b
+c_eps,7.2997E-04,K-2,eps_r c
+B_SIT,1.5,kg1/2 mol-1/2,SIT Debye-Hueckel denominator constant; multiplied by rho_sol-1/2
+I_MAX_SIT,6000,mol m-3,Ionic strength above which SIT is outside its range
+eps_Na_Q,0,m3 mol-1,SIT interaction coefficient of Na+ with Q; used only when the species is an anion
+eps_Na_Qr,0,m3 mol-1,SIT interaction coefficient of Na+ with the Q radical anion; used only when the species is an anion
+eps_Na_Q2,0,m3 mol-1,SIT interaction coefficient of Na+ with the Q dianion; used only when the species is an anion
+eps_Na_QHr,0,m3 mol-1,SIT interaction coefficient of Na+ with the QH radical; used only when the species is an anion
+eps_Na_QH,0,m3 mol-1,SIT interaction coefficient of Na+ with QH-; used only when the species is an anion
+eps_Na_QH2,0,m3 mol-1,SIT interaction coefficient of Na+ with QH2; used only when the species is an anion
+eps_Na_OH,0,m3 mol-1,SIT interaction coefficient of Na+ with OH-
+eps_Na_HCO3,0,m3 mol-1,SIT interaction coefficient of Na+ with HCO3-
+eps_Na_CO3,0,m3 mol-1,SIT interaction coefficient of Na+ with CO3 2-
+eps_Na_QC,0,m3 mol-1,SIT interaction coefficient of Na+ with the Q(CO2) 2- adduct; used only when the species is an anion
+eps_Na_QC2,0,m3 mol-1,SIT interaction coefficient of Na+ with the Q(CO2)2 2- bis-adduct; used only when the species is an anion
+eps_Na_QCr,0,m3 mol-1,SIT interaction coefficient of Na+ with the Q(CO2) radical adduct; used only when the species is an anion
+eps_Na_QC2r,0,m3 mol-1,SIT interaction coefficient of Na+ with the Q(CO2)2 radical bis-adduct; used only when the species is an anion
+eps_Na_X,0,m3 mol-1,SIT interaction coefficient of Na+ with the supporting electrolyte anion

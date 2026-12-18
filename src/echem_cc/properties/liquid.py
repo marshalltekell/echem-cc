@@ -13,7 +13,8 @@ their own charge.
 
 Inherent reactions (fast acid--base equilibria, §2, §11.3)
 ----------------------------------------------------------
-R4, R5, R6, R9 and R10, in log form on a molar concentration basis (mol m^-3). The
+R4, R5, R6, R9 and R10, in log form on a molar concentration basis (mol m^-3), with the SIT
+activity coefficients for SIT = 1 (§3.1.1). The
 hydroxide routes R15--R17 are R6 - R10, R9 - R10 and R5 - R10 (§11.4) and add no equilibria.
 With water an explicit species, R10 carries the neat-water concentration (§3):
 
@@ -28,11 +29,19 @@ Solutes take no volume: the molar density is C_H2O / x_H2O, so [H2O] = C_H2O(T) 
 Properties
 ----------
 - Water density, Kell (1975); C_H2O = ρ_sol / M_w (§12.1).
-- Water activity (§3.1.5, ideal, SIT = 0): ln a_w = -M_w Σ_k m_k, m_k = c_k / ρ_sol.
+- Water activity (§3.1.5): ln a_w = -M_w Φ Σ_k m_k, m_k = c_k / ρ_sol, with Φ = 1 for
+  SIT = 0.
 - Water vapor pressure, Antoine (§4.1).
 - Henry's constants of CO2 (van't Hoff) and O2 (CRC 5-134), as p = H M_w c / ρ_sol (§4, §4.2).
 - Liquid viscosity (Vogel), surface tension (quadratic) and Stokes--Einstein diffusivities
   (§12.1).
+
+Activity (§3.1)
+---------------
+The SIT switch and parameters are in ``data/liquid_sit_parameters.csv``. With SIT = 0 the
+solution is ideal (:class:`DiluteAqueous`, γ_i = 1); with SIT = 1, :class:`DiluteAqueousSIT`
+gives SIT activity coefficients and the inherent equilibria hold on activities
+(:class:`LogPowerLawActivityEquil`), with ``log_k_eq`` = ln K_j,0.
 """
 
 from math import log as _ln
@@ -54,16 +63,27 @@ from idaes.models.properties.modular_properties.eos.ideal import Ideal
 from idaes.models.properties.modular_properties.phase_equil.henry import HenryType
 from idaes.models.properties.modular_properties.pure.NIST import NIST
 from idaes.models.properties.modular_properties.reactions.equilibrium_forms import (
+    LogPowerLawEquilScaler,
     log_power_law_equil,
 )
 from idaes.models.properties.modular_properties.state_definitions import FcTP
-from pyomo.environ import Var, exp, log, log10, value
+from pyomo.environ import Expression, Var, exp, log, log10, value
 from pyomo.environ import units as pyunits
 
 from echem_cc.properties.parameters import read_parameters
+from echem_cc.properties.sit import (
+    LN10,
+    debye_huckel_slope,
+    debye_huckel_term,
+    osmotic_excess,
+    permittivity_water,
+)
 
 DEFAULT_PARAMETERS = Path(__file__).parent / "data" / "liquid_parameters.csv"
 """Path: default liquid parameter CSV."""
+
+DEFAULT_SIT_PARAMETERS = Path(__file__).parent / "data" / "liquid_sit_parameters.csv"
+"""Path: default SIT parameter CSV."""
 
 SPECIES = {
     "Q": ("Q", 0, True),
@@ -91,6 +111,9 @@ Na+ and X; the charge of X is z_X."""
 
 SOLVENT = "H2O"
 """str: solvent component."""
+
+SPECTATOR = "Na_+"
+"""str: spectator cation; the only cation with SIT interaction coefficients (§3.1.3, §8.6)."""
 
 BASE_UNITS = {
     "time": pyunits.s,
@@ -279,6 +302,256 @@ class DiluteAqueous(Ideal):
             1.
         """
         return 1
+
+
+def _charge(b: Any, j: str) -> int:
+    """Charge of component j (0 for a neutral species)."""
+    return getattr(b.params.get_component(j).config, "charge", None) or 0
+
+
+class DiluteAqueousSIT(DiluteAqueous):
+    r"""Dilute aqueous solution with SIT activity coefficients (SIT = 1; §3.1, §8.6, §12.1).
+
+    Solutes take no volume, as in :class:`DiluteAqueous`. With c_i and I in mol m^-3:
+
+    .. math::
+
+       \log_{10}\gamma_i = -z_i^2 D + \sum_j c_j\varepsilon_{ij}, \qquad
+       D = \frac{A\sqrt{I}}{1 + B\rho_{sol}^{-1/2}\sqrt{I}}, \qquad
+       I = \frac{1}{2}\sum_i z_i^2 c_i
+
+    I includes Na+ and the supporting electrolyte anion X. ε_ij is nonzero only for Na+
+    with an anion, so for an anion a, log10 γ_a = -z_a^2 D + ε_Na,a [Na+], and for Na+,
+    log10 γ_Na = -D + Σ_a ε_Na,a c_a. Other cations get the Debye--Hückel term only and
+    neutral species, water included, γ = 1 (§3.1.2). A and ε_r follow
+    :func:`~echem_cc.properties.sit.debye_huckel_slope` and
+    :func:`~echem_cc.properties.sit.permittivity_water` in the state-block temperature.
+
+    Solute activities are a_i = γ_i c_i (mol m^-3). The water activity (§3.1.5) is
+
+    .. math::
+
+       \ln a_w = -M_w\Phi\sum_k m_k, \qquad m_k = \frac{c_k}{\rho_{sol}}
+
+    with (Φ - 1) Σ m_k from :func:`~echem_cc.properties.sit.osmotic_excess`; the
+    activity coefficient of water is γ_w = exp[-M_w (Φ - 1) Σ m_k].
+
+    State-block expressions
+    -----------------------
+    ``sit_ionic_strength`` (I, mol m^-3), ``sit_A`` (A, m^3/2 mol^-1/2), ``sit_dh``
+    (D, dimensionless), ``log_gamma_sit`` (ln γ_i of §3.1.1 by phase and true component,
+    dimensionless; 0 for neutral species and water), ``sit_molality_sum`` (Σ m_k,
+    mol kg^-1), ``sit_osmotic_excess`` ((Φ - 1) Σ m_k, mol kg^-1) and
+    ``sit_osmotic_coeff`` (Φ, dimensionless). Single liquid phase only.
+    """
+
+    @staticmethod
+    def build_parameters(pobj: PhaseData) -> None:
+        """Create the SIT parameters on the phase.
+
+        Parameters
+        ----------
+        pobj : idaes.core.base.phases.PhaseData
+            Liquid phase; gets ``sit_C_DH`` (m^3/2 mol^-1/2 K^3/2), ``sit_eps_r_a``
+            (dimensionless), ``sit_eps_r_b`` (K^-1), ``sit_eps_r_c`` (K^-2), ``sit_B``
+            (kg^1/2 mol^-1/2), ``sit_I_max`` (mol m^-3) and ``sit_eps_Na`` (m^3 mol^-1,
+            indexed by the anions in ``parameter_data["sit_eps_Na"]``).
+        """
+        pobj.sit_C_DH = Var(
+            units=pyunits.m**1.5 * pyunits.mol**-0.5 * pyunits.K**1.5, doc="Debye-Huckel C"
+        )
+        set_param_from_config(pobj, param="sit_C_DH")
+        for name, u in (("a", pyunits.dimensionless), ("b", pyunits.K**-1), ("c", pyunits.K**-2)):
+            pobj.add_component(f"sit_eps_r_{name}", Var(units=u, doc=f"eps_r {name}"))
+            set_param_from_config(pobj, param="sit_eps_r", index=name)
+        pobj.sit_B = Var(units=pyunits.kg**0.5 * pyunits.mol**-0.5, doc="SIT B")
+        set_param_from_config(pobj, param="sit_B")
+        pobj.sit_I_max = Var(units=pyunits.mol / pyunits.m**3, doc="SIT ionic strength limit")
+        set_param_from_config(pobj, param="sit_I_max")
+        eps = pobj.config.parameter_data["sit_eps_Na"]
+        u = pyunits.m**3 / pyunits.mol
+        pobj.sit_eps_Na = Var(list(eps), units=u, doc="SIT eps of Na+ with an anion")
+        for j, (v, vu) in eps.items():
+            pobj.sit_eps_Na[j].fix(pyunits.convert_value(v, from_units=vu, to_units=u))
+
+    @staticmethod
+    def common(b: Any, pobj: PhaseData) -> None:
+        """Build the SIT expressions on the state block (see the class docstring).
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        pobj : idaes.core.base.phases.PhaseData
+            Liquid phase with the SIT parameters.
+        """
+        p = pobj.local_name
+        T = b.temperature
+        comps = [j for pp, j in b.params.true_phase_component_set if pp == p]
+        conc = b.conc_mol_phase_comp_true
+        rho = _rho(b, T)
+        eps = pobj.sit_eps_Na
+
+        b.sit_ionic_strength = Expression(
+            expr=0.5 * sum(_charge(b, j) ** 2 * conc[p, j] for j in comps if _charge(b, j)),
+            doc="Ionic strength, mol m^-3",
+        )
+        eps_r = permittivity_water(pobj.sit_eps_r_a, pobj.sit_eps_r_b, pobj.sit_eps_r_c, T)
+        b.sit_A = Expression(
+            expr=debye_huckel_slope(pobj.sit_C_DH, eps_r, T), doc="Debye-Huckel slope"
+        )
+        b.sit_dh = Expression(
+            expr=debye_huckel_term(b.sit_A, pobj.sit_B, rho, b.sit_ionic_strength),
+            doc="Debye-Huckel term",
+        )
+
+        def rule_log_gamma(b: Any, pp: str, j: str) -> Any:
+            z = _charge(b, j)
+            if z == 0:
+                return 0
+            lg = -(z**2) * b.sit_dh
+            if j in eps:
+                lg = lg + eps[j] * conc[pp, SPECTATOR]
+            elif j == SPECTATOR:
+                lg = lg + sum(eps[a] * conc[pp, a] for a in eps)
+            return LN10 * lg
+
+        b.log_gamma_sit = Expression(
+            b.params.true_phase_component_set, rule=rule_log_gamma, doc="ln gamma (SIT)"
+        )
+
+        m = {j: conc[p, j] / rho for j in comps if j != SOLVENT}
+        b.sit_molality_sum = Expression(expr=sum(m.values()), doc="Sum of molalities")
+        m_eps = m[SPECTATOR] * sum(eps[a] * m[a] for a in eps)
+        b.sit_osmotic_excess = Expression(
+            expr=osmotic_excess(b.sit_A, pobj.sit_B, rho, b.sit_ionic_strength, m_eps),
+            doc="(Phi - 1) sum(m_k)",
+        )
+        b.sit_osmotic_coeff = Expression(
+            expr=1 + b.sit_osmotic_excess / b.sit_molality_sum, doc="Osmotic coefficient"
+        )
+
+    @staticmethod
+    def act_phase_comp(b: Any, p: str, j: str) -> Any:
+        """Return the activity of a component.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        p : str
+            Phase name.
+        j : str
+            Component name.
+
+        Returns
+        -------
+        pyomo expression
+            a_w (dimensionless) for water; γ_j c_j (mol m^-3) for solutes.
+        """
+        if j != SOLVENT:
+            return exp(b.log_gamma_sit[p, j]) * b.conc_mol_phase_comp_true[p, j]
+        mw = b.params.get_component(SOLVENT).mw
+        return exp(-mw * (b.sit_molality_sum + b.sit_osmotic_excess))
+
+    @staticmethod
+    def act_phase_comp_true(b: Any, p: str, j: str) -> Any:
+        """Return the activity of a true component; see :meth:`act_phase_comp`.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        p : str
+            Phase name.
+        j : str
+            Component name.
+
+        Returns
+        -------
+        pyomo expression
+            Activity.
+        """
+        return DiluteAqueousSIT.act_phase_comp(b, p, j)
+
+    @staticmethod
+    def act_coeff_phase_comp(b: Any, p: str, j: str) -> Any:
+        """Return the activity coefficient.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        p : str
+            Phase name.
+        j : str
+            Component name.
+
+        Returns
+        -------
+        pyomo expression
+            γ_w = exp[-M_w (Φ - 1) Σ m_k] for water; γ_j for solutes; dimensionless.
+        """
+        if j != SOLVENT:
+            return exp(b.log_gamma_sit[p, j])
+        mw = b.params.get_component(SOLVENT).mw
+        return exp(-mw * b.sit_osmotic_excess)
+
+    @staticmethod
+    def act_coeff_phase_comp_true(b: Any, p: str, j: str) -> Any:
+        """Return the activity coefficient of a true component; see :meth:`act_coeff_phase_comp`.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        p : str
+            Phase name.
+        j : str
+            Component name.
+
+        Returns
+        -------
+        pyomo expression
+            Activity coefficient, dimensionless.
+        """
+        return DiluteAqueousSIT.act_coeff_phase_comp(b, p, j)
+
+
+def sit_enabled(params: Any) -> bool:
+    """Return whether a liquid parameter block uses SIT activity coefficients.
+
+    Parameters
+    ----------
+    params : GenericParameterBlock
+        Liquid property parameter block.
+
+    Returns
+    -------
+    bool
+        True if a phase has the :class:`DiluteAqueousSIT` equation of state.
+    """
+    return any(
+        issubclass(params.get_phase(p).config.equation_of_state, DiluteAqueousSIT)
+        for p in params.phase_list
+    )
+
+
+def ionic_strength_in_range(b: Any) -> bool:
+    """Return whether the ionic strength of a solved SIT state block is within I_MAX_SIT.
+
+    Parameters
+    ----------
+    b : StateBlockData
+        Liquid state block with the :class:`DiluteAqueousSIT` equation of state.
+
+    Returns
+    -------
+    bool
+        True if I <= I_MAX_SIT.
+    """
+    pobj = b.params.get_phase(b.params.phase_list.first())
+    return value(b.sit_ionic_strength) <= value(pobj.sit_I_max)
 
 
 # -----------------------------------------------------------------------------
@@ -845,6 +1118,54 @@ class KwBanduraLvov(KaConstant):
         return b.log_k_eq[r_idx] == ln_K10 - ln_C_H2O
 
 
+class LogPowerLawActivityEquil:
+    r"""Log-form equilibrium on activities a_i = γ_i c_i, for SIT = 1 (§3.1.1, §3.1.2).
+
+    ``log_k_eq`` stays ln K_j,0; the activity coefficients ``log_gamma_sit`` of
+    :class:`DiluteAqueousSIT` give the effective, concentration-based constant:
+
+    .. math::
+
+       \ln K_{j,0} = \sum_i \nu_{ij}\left(\ln c_i + \ln\gamma_i\right)
+       \iff K_j = \frac{\prod_P c_i^{\nu_{ij}}}{\prod_R c_i^{\nu_{ij}}}
+       = K_{j,0}\frac{\prod_R\gamma_i^{\nu_{ij}}}{\prod_P\gamma_i^{\nu_{ij}}}
+    """
+
+    default_scaler = LogPowerLawEquilScaler
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return the equilibrium constraint.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        rblock : pyomo Block
+            Inherent reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo relational expression
+            ln K_j,0 = Σ ν_ij (ln c_i + ln γ_i).
+        """
+        e = 0
+        for p, j in b.params.true_phase_component_set:
+            o = rblock.reaction_order[p, j]
+            if o.value != 0:
+                e = e + o * (b.log_conc_mol_phase_comp_true[p, j] + b.log_gamma_sit[p, j])
+        return b.log_k_eq[r_idx] == e
+
+    @staticmethod
+    def calculate_scaling_factors(b: Any, sf_keq: float) -> float:
+        """Return the scaling factor of the constraint, that of ``log_k_eq``."""
+        return sf_keq
+
+
 # -----------------------------------------------------------------------------
 INHERENT = {
     "R4": ({"QH": -1, "Q_-": 1, "H_+": 1}, KaConstant),
@@ -914,13 +1235,21 @@ def conc_supporting_electrolyte(path: str | PathLike | None = None) -> Any:
     return value * units
 
 
-def liquid_config(path: str | PathLike | None = None) -> dict[str, Any]:
-    """Build the ``GenericParameterBlock`` configuration from a parameter CSV.
+def liquid_config(
+    path: str | PathLike | None = None, sit_path: str | PathLike | None = None
+) -> dict[str, Any]:
+    """Build the ``GenericParameterBlock`` configuration from the parameter CSVs.
+
+    With SIT = 0 in the SIT CSV, the equation of state is :class:`DiluteAqueous` and the
+    inherent equilibria are ``log_power_law_equil`` on molar concentrations; with SIT = 1,
+    :class:`DiluteAqueousSIT` and :class:`LogPowerLawActivityEquil` (§3.1).
 
     Parameters
     ----------
     path : str or os.PathLike, optional
         Parameter CSV; defaults to :data:`DEFAULT_PARAMETERS`.
+    sit_path : str or os.PathLike, optional
+        SIT parameter CSV; defaults to :data:`DEFAULT_SIT_PARAMETERS`.
 
     Returns
     -------
@@ -935,6 +1264,8 @@ def liquid_config(path: str | PathLike | None = None) -> dict[str, Any]:
         If z_X is not negative.
     """
     par = read_parameters(DEFAULT_PARAMETERS if path is None else path)
+    sit = read_parameters(DEFAULT_SIT_PARAMETERS if sit_path is None else sit_path)
+    sit_on = sit["SIT"][0] != 0
     z = charges(par)
     if z["X"] >= 0:
         raise ValueError("z_X must be negative")
@@ -987,27 +1318,37 @@ def liquid_config(path: str | PathLike | None = None) -> dict[str, Any]:
         r: {
             "stoichiometry": {("Liq", j): nu for j, nu in stoich.items()},
             "equilibrium_constant": k_eq,
-            "equilibrium_form": log_power_law_equil,
+            "equilibrium_form": LogPowerLawActivityEquil if sit_on else log_power_law_equil,
             "concentration_form": ConcentrationForm.molarity,
             "parameter_data": reaction_data[r],
         }
         for r, (stoich, k_eq) in INHERENT.items()
     }
 
+    phase_data = {
+        "visc_d_A": par["A_mu"],
+        "visc_d_B": par["B_mu"],
+        "visc_d_C": par["C_mu"],
+        "surf_tens_coeff": {f"s{n}": par[f"s{n}"] for n in range(3)},
+    }
+    if sit_on:
+        phase_data.update(
+            sit_C_DH=sit["C_DH"],
+            sit_eps_r={i: sit[f"{i}_eps"] for i in ("a", "b", "c")},
+            sit_B=sit["B_SIT"],
+            sit_I_max=sit["I_MAX_SIT"],
+            sit_eps_Na={j: sit[f"eps_Na_{SPECIES[j][0]}"] for j in SPECIES if z[j] < 0},
+        )
+
     return {
         "components": components,
         "phases": {
             "Liq": {
                 "type": AqueousPhase,
-                "equation_of_state": DiluteAqueous,
+                "equation_of_state": DiluteAqueousSIT if sit_on else DiluteAqueous,
                 "visc_d_phase": ViscosityVogel,
                 "surf_tens_phase": SurfTensQuadratic,
-                "parameter_data": {
-                    "visc_d_A": par["A_mu"],
-                    "visc_d_B": par["B_mu"],
-                    "visc_d_C": par["C_mu"],
-                    "surf_tens_coeff": {f"s{n}": par[f"s{n}"] for n in range(3)},
-                },
+                "parameter_data": phase_data,
             }
         },
         "base_units": BASE_UNITS,

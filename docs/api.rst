@@ -13,6 +13,9 @@ Properties
 .. automodule:: echem_cc.properties.vapor
    :members:
 
+.. automodule:: echem_cc.properties.sit
+   :members:
+
 .. automodule:: echem_cc.properties.liquid
    :members:
 

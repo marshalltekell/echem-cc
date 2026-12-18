@@ -19,7 +19,10 @@ set by the equilibrium constant so that the rate is zero at equilibrium (§3):
    r_j = k_{j,f}\Big(\prod_{i\in R_j}c_i^{\nu_{ij}}
    - \frac{1}{K_j}\prod_{i\in P_j}c_i^{\nu_{ij}}\Big)
 
-Activity is ideal (SIT = 0, all γ_i = 1), so K_j = K_{j,0} and k'_{j,f} = k_{j,f} (§3.1.1).
+With SIT = 0 in the liquid package, activity is ideal (all γ_i = 1), so K_j = K_{j,0} and
+k'_{j,f} = k_{j,f}. With SIT = 1, the rates are on activities a_i = γ_i c_i, with the
+transition-state activity coefficient γ_TS,j (§3.1.1); see :class:`ReversibleMassAction`.
+The switch is that of the liquid package; the reaction package has none of its own.
 
 Thermodynamic closures
 ----------------------
@@ -38,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from idaes.core.util.constants import Constants
+from idaes.core.util.math import smooth_max, smooth_min
 from idaes.core.util.misc import set_param_from_config
 from idaes.models.properties.modular_properties.base.generic_reaction import (
     ConcentrationForm,
@@ -55,11 +59,17 @@ from echem_cc.properties.liquid import (
     DensMolWater,
     KaClarkeGlew,
     pk_clarke_glew,
+    sit_enabled,
 )
 from echem_cc.properties.parameters import read_parameters
+from echem_cc.properties.sit import LN10
 
 DEFAULT_PARAMETERS = Path(__file__).parent / "data" / "liquid_reaction_parameters.csv"
 """Path: default liquid reaction parameter CSV."""
+
+CAP_EPS = 1e-4
+"""float: smoothing width of the k_D cap in ln k (dimensionless); the capped constant is
+within a relative CAP_EPS / 2 of min(k'_f, max(k_f, k_D))."""
 
 
 def _units(rblock: Any) -> Any:
@@ -70,6 +80,11 @@ def _units(rblock: Any) -> Any:
 def _reactant_order(config: Any) -> int:
     """Sum of the reactant stoichiometric coefficients (overall forward order)."""
     return sum(-nu for nu in config.stoichiometry.values() if nu < 0)
+
+
+def _charge(state: Any, j: str) -> int:
+    """Charge of component j of the liquid package (0 for a neutral species)."""
+    return getattr(state.params.get_component(j).config, "charge", None) or 0
 
 
 def _delta_nu(b: Any, r_idx: str) -> int:
@@ -240,21 +255,50 @@ class ArrheniusRefWater(ArrheniusRef):
 # -----------------------------------------------------------------------------
 # Rate forms
 class ReversibleMassAction:
-    r"""Reversible mass-action rate with the reverse rate set by K (§3); base class.
+    r"""Reversible mass-action rate with the reverse rate set by K (§3, §3.1.1); base class.
+
+    With SIT = 0 in the liquid package (all γ_i = 1):
 
     .. math::
 
        r_j = k_{j,f}\Big(\prod_{i\in R_j}c_i^{\nu_{ij}}
+       - \frac{1}{K_{j,0}}\prod_{i\in P_j}c_i^{\nu_{ij}}\Big)
+
+    With SIT = 1, on activities a_i = γ_i c_i, with γ_i the ``log_gamma_sit`` of the liquid
+    state block (§3.1.1):
+
+    .. math::
+
+       r_j = \frac{k_{j,f}}{\gamma_{\ddagger,j}}\Big(\prod_{i\in R_j}a_i^{\nu_{ij}}
+       - \frac{1}{K_{j,0}}\prod_{i\in P_j}a_i^{\nu_{ij}}\Big)
+       = k'_{j,f}\Big(\prod_{i\in R_j}c_i^{\nu_{ij}}
        - \frac{1}{K_j}\prod_{i\in P_j}c_i^{\nu_{ij}}\Big)
 
-    c_i are the true molar concentrations (mol m^-3). K_j has units (mol m^-3)^Δν, where Δν
-    is the sum of the stoichiometric coefficients. Subclasses give ln(K_j / (mol m^-3)^Δν)
+    .. math::
+
+       k'_{j,f} = \frac{k_{j,f}}{\gamma_{\ddagger,j}}\prod_{i\in R_j}\gamma_i^{\nu_{ij}},
+       \qquad K_j = K_{j,0}\frac{\prod_{i\in R_j}\gamma_i^{\nu_{ij}}}
+       {\prod_{i\in P_j}\gamma_i^{\nu_{ij}}}, \qquad
+       \log_{10}\gamma_{\ddagger,j} = -z_{\ddagger,j}^2 D, \qquad
+       z_{\ddagger,j} = \sum_{i\in R_j}\nu_{ij}z_i
+
+    with D the Debye--Hückel term ``sit_dh``. If ``k_D`` is in ``parameter_data``, k'_j,f is
+    capped at the diffusion limit, k'_j,f <= max(k_j,f, k_D), in both directions, so K_j is
+    unchanged. The cap is smooth in ln k (width :data:`CAP_EPS`):
+
+    .. math::
+
+       \ln k'_{j,f,\mathrm{cap}} = \mathrm{smooth\_min}\big(\ln k'_{j,f},\
+       \mathrm{smooth\_max}(\ln k_{j,f}, \ln k_D)\big)
+
+    c_i are the true molar concentrations (mol m^-3). K_j,0 has units (mol m^-3)^Δν, where
+    Δν is the sum of the stoichiometric coefficients. Subclasses give ln(K_j,0 / (mol m^-3)^Δν)
     in :meth:`log_k_eq`.
     """
 
     @staticmethod
     def build_parameters(rblock: Any, config: Any) -> None:
-        """Create no parameters.
+        """Create k_D ((m^3 mol^-1)^(n-1) s^-1) on the reaction block if given in ``parameter_data``.
 
         Parameters
         ----------
@@ -263,10 +307,15 @@ class ReversibleMassAction:
         config : ConfigBlock
             Reaction configuration.
         """
+        if "k_D" in config.parameter_data:
+            u = _units(rblock)
+            order = _reactant_order(config)
+            rblock.k_D = Var(units=u.DENSITY_MOLE ** (1 - order) / u.TIME, doc="Diffusion limit")
+            set_param_from_config(rblock, param="k_D", config=config)
 
     @staticmethod
     def log_k_eq(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
-        """Return ln(K_j / (mol m^-3)^Δν).
+        """Return ln(K_j,0 / (mol m^-3)^Δν).
 
         Parameters
         ----------
@@ -287,13 +336,13 @@ class ReversibleMassAction:
         Raises
         ------
         NotImplementedError
-            Always; subclasses define K_j.
+            Always; subclasses define K_j,0.
         """
         raise NotImplementedError
 
     @classmethod
     def k_eq(cls, b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
-        """Return K_j ((mol m^-3)^Δν).
+        """Return K_j,0 ((mol m^-3)^Δν).
 
         Parameters
         ----------
@@ -309,7 +358,7 @@ class ReversibleMassAction:
         Returns
         -------
         pyomo expression
-            Equilibrium constant, (mol m^-3)^Δν.
+            Zero-ionic-strength equilibrium constant, (mol m^-3)^Δν.
         """
         u = _units(rblock)
         return exp(cls.log_k_eq(b, rblock, r_idx, T)) * u.DENSITY_MOLE ** _delta_nu(b, r_idx)
@@ -337,15 +386,35 @@ class ReversibleMassAction:
         c = get_concentration_term(b, r_idx)
         fwd = 1
         bwd = 1
-        for (r, p, j), nu in b.params.rate_reaction_stoichiometry.items():
-            if r != r_idx or nu == 0:
-                continue
+        stoich = [
+            (p, j, nu)
+            for (r, p, j), nu in b.params.rate_reaction_stoichiometry.items()
+            if r == r_idx and nu != 0
+        ]
+        for p, j, nu in stoich:
             term = c[p, j] if abs(nu) == 1 else c[p, j] ** abs(nu)
             if nu < 0:
                 fwd = fwd * term
             else:
                 bwd = bwd * term
-        return b.k_rxn[r_idx] * (fwd - bwd / cls.k_eq(b, rblock, r_idx, T))
+        K0 = cls.k_eq(b, rblock, r_idx, T)
+        state = b.state_ref
+        if not sit_enabled(state.params):
+            return b.k_rxn[r_idx] * (fwd - bwd / K0)
+
+        lg = state.log_gamma_sit
+        s_r = sum(-nu * lg[p, j] for p, j, nu in stoich if nu < 0)
+        s_p = sum(nu * lg[p, j] for p, j, nu in stoich if nu > 0)
+        z_ts = sum(-nu * _charge(state, j) for _, j, nu in stoich if nu < 0)
+        ln_g_ts = -LN10 * z_ts**2 * state.sit_dh
+        k_f = b.k_rxn[r_idx]
+        u_k = pyunits.get_units(k_f)
+        ln_kf = log(k_f / u_k)
+        ln_k = ln_kf + s_r - ln_g_ts
+        if hasattr(rblock, "k_D"):
+            ln_cap = smooth_max(ln_kf, log(rblock.k_D / u_k), CAP_EPS)
+            ln_k = smooth_min(ln_k, ln_cap, CAP_EPS)
+        return exp(ln_k) * u_k * (fwd - bwd * exp(s_p - s_r) / K0)
 
 
 class KConstant(ReversibleMassAction):
@@ -358,7 +427,7 @@ class KConstant(ReversibleMassAction):
 
     @staticmethod
     def build_parameters(rblock: Any, config: Any) -> None:
-        """Create K_j ((mol m^-3)^Δν) on the reaction block.
+        """Create K_j,0 ((mol m^-3)^Δν) and k_D (:class:`ReversibleMassAction`) on the reaction block.
 
         Parameters
         ----------
@@ -367,6 +436,7 @@ class KConstant(ReversibleMassAction):
         config : ConfigBlock
             Reaction configuration.
         """
+        ReversibleMassAction.build_parameters(rblock, config)
         u = _units(rblock)
         dnu = sum(config.stoichiometry.values())
         rblock.k_eq_ref = Var(units=u.DENSITY_MOLE**dnu, doc="Equilibrium constant")
@@ -412,7 +482,7 @@ class KComproportionation(ReversibleMassAction):
 
     @staticmethod
     def build_parameters(rblock: Any, config: Any) -> None:
-        """Create E_1 and E_2 (V) on the reaction block if given in ``parameter_data``.
+        """Create E_1 and E_2 (V) if given in ``parameter_data``, and k_D (:class:`ReversibleMassAction`).
 
         Parameters
         ----------
@@ -421,6 +491,7 @@ class KComproportionation(ReversibleMassAction):
         config : ConfigBlock
             Reaction configuration.
         """
+        ReversibleMassAction.build_parameters(rblock, config)
         if "k_eq_E1" in config.parameter_data:
             for e in ("E1", "E2"):
                 rblock.add_component(f"k_eq_{e}", Var(units=pyunits.V, doc=f"Potential {e}"))
@@ -469,7 +540,7 @@ class KHydration(ReversibleMassAction):
 
     @staticmethod
     def build_parameters(rblock: Any, config: Any) -> None:
-        """Create pK_ref, Δ_r H and Δ_r C_p of pKa7 (see :class:`KaClarkeGlew`).
+        """Create pK_ref, Δ_r H and Δ_r C_p of pKa7 (:class:`KaClarkeGlew`) and k_D.
 
         Parameters
         ----------
@@ -478,6 +549,7 @@ class KHydration(ReversibleMassAction):
         config : ConfigBlock
             Reaction configuration.
         """
+        ReversibleMassAction.build_parameters(rblock, config)
         KaClarkeGlew.build_parameters(rblock, config)
 
     @staticmethod
@@ -614,6 +686,9 @@ def liquid_reaction_config(path: str | PathLike | None = None) -> dict[str, Any]
     for r in ("R11", "R12", "R13", "R14"):
         n = r[1:]
         methods[r] = (RateConstant, KConstant, {"k_f": par[f"k{n}f"], "k_eq_ref": par[f"K{n}"]})
+
+    for r in methods:
+        methods[r][2]["k_D"] = par["k_D"]
 
     rate_reactions = {
         r: {

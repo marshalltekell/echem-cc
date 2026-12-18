@@ -1,18 +1,19 @@
 """Parameter CSV reader for property packages.
 
 The CSV format is ``Parameter,Value,Units,Description``, one parameter per row. Units are
-space-separated tokens of a unit symbol and an optional integer exponent, e.g. ``J mol-1 K-1``,
-``m2 s-1`` or ``Pa s``; ``-`` is dimensionless.
+space-separated tokens of a unit symbol and an optional integer or fractional exponent, e.g.
+``J mol-1 K-1``, ``m2 s-1``, ``Pa s`` or ``L1/2 mol-1/2``; ``-`` is dimensionless.
 """
 
 import csv
 import re
+from fractions import Fraction
 from os import PathLike
 
 from pyomo.core.base.units_container import _PyomoUnit
 from pyomo.environ import units as pyunits
 
-_TOKEN = re.compile(r"^([A-Za-z]+)(-?\d+)?$")
+_TOKEN = re.compile(r"^([A-Za-z]+)(-?\d+(?:/\d+)?)?$")
 
 
 def parse_units(text: str) -> _PyomoUnit:
@@ -21,7 +22,8 @@ def parse_units(text: str) -> _PyomoUnit:
     Parameters
     ----------
     text : str
-        Unit string, e.g. ``"J mol-1 K-1"``; ``"-"`` or empty for dimensionless.
+        Unit string, e.g. ``"J mol-1 K-1"`` or ``"L1/2 mol-1/2"``; ``"-"`` or empty for
+        dimensionless.
 
     Returns
     -------
@@ -31,7 +33,7 @@ def parse_units(text: str) -> _PyomoUnit:
     Raises
     ------
     ValueError
-        If a token is not a unit symbol with an optional integer exponent.
+        If a token is not a unit symbol with an optional integer or fractional exponent.
     """
     text = text.strip()
     if text in ("", "-"):
@@ -43,7 +45,10 @@ def parse_units(text: str) -> _PyomoUnit:
             raise ValueError(f"Cannot parse unit token {token!r} in {text!r}")
         symbol, exponent = match.groups()
         unit = getattr(pyunits, symbol)
-        result = result * (unit if exponent is None else unit ** int(exponent))
+        if exponent is not None:
+            n = Fraction(exponent)
+            unit = unit ** (int(n) if n.denominator == 1 else float(n))
+        result = result * unit
     return result
 
 
