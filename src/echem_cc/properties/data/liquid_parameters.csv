@@ -1,0 +1,82 @@
+Parameter,Value,Units,Description (no commas)
+T_ref,298.15,K,Reference temperature of the temperature-dependent forms
+mw_H2O,0.018015268,kg mol-1,H2O molar mass (Bandura and Lvov 2006)
+mw_CO2,0.04401,kg mol-1,CO2 molar mass
+mw_O2,0.032,kg mol-1,O2 molar mass
+mw_H,0.001008,kg mol-1,H+ molar mass
+mw_OH,0.017007,kg mol-1,OH- molar mass
+mw_HCO3,0.061017,kg mol-1,HCO3- molar mass
+mw_CO3,0.060009,kg mol-1,CO3 2- molar mass
+mw_Na,0.02299,kg mol-1,Na+ molar mass
+mw_X,0.0960626,kg mol-1,Supporting electrolyte anion molar mass (sulfate)
+mw_Q,0.20821,kg mol-1,Q molar mass (anthraquinone C14H8O2)
+mw_Qr,0.20821,kg mol-1,Q radical anion molar mass
+mw_Q2,0.20821,kg mol-1,Q dianion molar mass
+mw_QHr,0.209218,kg mol-1,QH radical molar mass
+mw_QH,0.209218,kg mol-1,QH- molar mass
+mw_QH2,0.210226,kg mol-1,QH2 molar mass
+mw_QC,0.25222,kg mol-1,Q(CO2) 2- adduct molar mass
+mw_QC2,0.29623,kg mol-1,Q(CO2)2 2- bis-adduct molar mass
+mw_QCr,0.25222,kg mol-1,Q(CO2) radical adduct molar mass
+mw_QC2r,0.29623,kg mol-1,Q(CO2)2 radical bis-adduct molar mass
+z_Q,0,-,Backbone charge added to every quinone and adduct species (-2 for a disulfonate)
+z_X,-2,-,Charge of the supporting electrolyte anion (-2 sulfate or -1 chloride)
+C_SE,0,mol m-3,Supporting electrolyte anion concentration
+D25_H2O,2.30E-09,m2 s-1,H2O diffusivity at 25 C
+D25_CO2,1.91E-09,m2 s-1,Dissolved CO2 diffusivity at 25 C
+D25_O2,2.42E-09,m2 s-1,Dissolved O2 diffusivity at 25 C (CRC)
+D25_H,9.31E-09,m2 s-1,H+ diffusivity at 25 C
+D25_OH,5.27E-09,m2 s-1,OH- diffusivity at 25 C
+D25_HCO3,1.18E-09,m2 s-1,HCO3- diffusivity at 25 C
+D25_CO3,9.55E-10,m2 s-1,CO3 2- diffusivity at 25 C
+D25_Na,1.334E-09,m2 s-1,Na+ diffusivity at 25 C (CRC 5-77)
+D25_X,1.065E-09,m2 s-1,Supporting electrolyte anion diffusivity at 25 C (sulfate; CRC 5-77)
+D25_Q,7.50E-10,m2 s-1,Q diffusivity at 25 C
+D25_Qr,5.70E-10,m2 s-1,Q radical anion diffusivity at 25 C
+D25_Q2,5.70E-10,m2 s-1,Q dianion diffusivity at 25 C
+D25_QHr,5.70E-10,m2 s-1,QH radical diffusivity at 25 C
+D25_QH,5.70E-10,m2 s-1,QH- diffusivity at 25 C
+D25_QH2,5.70E-10,m2 s-1,QH2 diffusivity at 25 C
+D25_QC,5.70E-10,m2 s-1,Q(CO2) 2- adduct diffusivity at 25 C
+D25_QC2,5.70E-10,m2 s-1,Q(CO2)2 2- bis-adduct diffusivity at 25 C
+D25_QCr,5.70E-10,m2 s-1,Q(CO2) radical adduct diffusivity at 25 C
+D25_QC2r,5.70E-10,m2 s-1,Q(CO2)2 radical bis-adduct diffusivity at 25 C
+pKa4,5.0,-,pKa of QH radical to Q radical anion (R4)
+pKa5,7.24,-,pKa of QH2 to QH- (R5)
+pKa6,10.54,-,pKa of QH- to Q dianion (R6)
+pK_pKa9,10.329,-,pKa9 at T_ref (CRC 7-29)
+dH_pKa9,14700,J mol-1,pKa9 reaction enthalpy at T_ref
+dCp_pKa9,-249,J mol-1 K-1,pKa9 reaction heat capacity
+n_Kw,6,-,Kw Eq. 39 n (Bandura and Lvov 2006)
+a0_Kw,-0.864671,-,Kw alpha0 (rho in g cm-3)
+a1_Kw,8659.19,K,Kw alpha1
+a2_Kw,-22786.2,K2,Kw alpha2
+b0_Kw,0.642044,-,Kw beta0
+b1_Kw,-56.8534,K,Kw beta1
+b2_Kw,-0.375754,-,Kw beta2
+g0_Kw,0.61415,-,Kw ideal-gas pKw: g0 + g1 / T + g2 / T2 + g3 / T3
+g1_Kw,48251.33,K,Kw g1
+g2_Kw,-67707.93,K2,Kw g2
+g3_Kw,10102100,K3,Kw g3
+rho_a0,999.83952,kg m-3,Kell (1975) water density numerator: a0 + a1 t + ... + a5 t5 with t = T - 273.15 K
+rho_a1,16.945176,kg m-3 K-1,Kell a1
+rho_a2,-7.9870401E-03,kg m-3 K-2,Kell a2
+rho_a3,-46.170461E-06,kg m-3 K-3,Kell a3
+rho_a4,105.56302E-09,kg m-3 K-4,Kell a4
+rho_a5,-280.54253E-12,kg m-3 K-5,Kell a5
+rho_b,16.879850E-03,K-1,Kell denominator: 1 + b t
+A_mu,-10.2602,-,mu_sol Vogel: ln(mu / Pa s) = A + B / (T - C) (CRC 6-1 fit)
+B_mu,458.24,K,mu_sol Vogel B
+C_mu,156.54,K,mu_sol Vogel C
+s0,0.0756958,N m-1,sigma = s0 + s1 t + s2 t2 with t = T - 273.15 K (CRC 6-194)
+s1,-1.3735E-04,N m-1 K-1,sigma s1
+s2,-3.2333E-07,N m-1 K-2,sigma s2
+Href_H_CO2,1629,bar,H_CO2 at T_ref (CRC 5-136 fit)
+B_H_CO2,2350,K,H_CO2 van't Hoff slope (CRC 5-136 fit)
+A_H_O2,-66.7354,-,H_O2: ln X1 = A + B / T* + C ln T* with T* = T / 100 K (CRC 5-134)
+B_H_O2,87.4755,-,H_O2 B
+C_H_O2,24.4526,-,H_O2 C
+p0_H_O2,1.01325,bar,H_O2 = p0 / X1
+A_w,4.6543,-,Antoine A for water vapor pressure: log10(p_sat / bar) = A_w - B_w / (T + C_w) (NIST 255.9-373 K)
+B_w,1435.264,K,Antoine B for water vapor pressure
+C_w,-64.848,K,Antoine C for water vapor pressure

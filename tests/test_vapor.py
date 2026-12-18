@@ -13,7 +13,7 @@ from echem_cc.properties.vapor import vapor_config
 
 
 @pytest.fixture
-def state():
+def model():
     m = ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
     m.fs.vap = GenericParameterBlock(**vapor_config())
@@ -24,7 +24,12 @@ def state():
     s.pressure.fix(101325)
     for j, y in {"N2": 0.75, "O2": 0.2, "CO2": 0.01, "H2O": 0.04}.items():
         s.mole_frac_comp[j].fix(y)
-    return s
+    return m
+
+
+@pytest.fixture
+def state(model):
+    return model.fs.sb[0]
 
 
 def test_parse_units():
