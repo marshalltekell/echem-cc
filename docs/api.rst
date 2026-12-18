@@ -15,3 +15,6 @@ Properties
 
 .. automodule:: echem_cc.properties.liquid
    :members:
+
+.. automodule:: echem_cc.properties.liquid_reactions
+   :members:

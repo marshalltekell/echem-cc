@@ -92,6 +92,15 @@ Na+ and X; the charge of X is z_X."""
 SOLVENT = "H2O"
 """str: solvent component."""
 
+BASE_UNITS = {
+    "time": pyunits.s,
+    "length": pyunits.m,
+    "mass": pyunits.kg,
+    "amount": pyunits.mol,
+    "temperature": pyunits.K,
+}
+"""dict: SI base units of the liquid property and reaction packages."""
+
 
 # -----------------------------------------------------------------------------
 # Water density and neat-water concentration
@@ -709,12 +718,39 @@ class KaClarkeGlew(KaConstant):
         pyomo relational expression
             Constraint on ``log_k_eq``.
         """
-        Tr = b.params.temperature_ref
-        R = Constants.gas_constant
-        pK = rblock.k_eq_pK_ref - (
-            rblock.k_eq_dH * (1 / Tr - 1 / T) + rblock.k_eq_dCp * (Tr / T - 1 + log(T / Tr))
-        ) / (R * _ln(10))
+        pK = pk_clarke_glew(rblock, T, b.params.temperature_ref)
         return b.log_k_eq[r_idx] == -pK * _ln(10) + _LN_M3_PER_L
+
+
+def pk_clarke_glew(rblock: Any, T: Any, T_ref: Any) -> Any:
+    r"""Return pK(T) in the Clarke and Glew form with constant Δ_r C_p (§12.1).
+
+    .. math::
+
+       \mathrm{p}K(T) = \mathrm{p}K_\mathrm{ref} - \frac{1}{R\ln 10}\left[\Delta_r H^\circ
+       \left(\frac{1}{T_\mathrm{ref}} - \frac{1}{T}\right) + \Delta_r C_p^\circ
+       \left(\frac{T_\mathrm{ref}}{T} - 1 + \ln\frac{T}{T_\mathrm{ref}}\right)\right]
+
+    Parameters
+    ----------
+    rblock : pyomo Block
+        Reaction parameter block with ``k_eq_pK_ref`` (dimensionless), ``k_eq_dH``
+        (J mol^-1) and ``k_eq_dCp`` (J mol^-1 K^-1), as built by
+        :meth:`KaClarkeGlew.build_parameters`.
+    T : pyomo Var or expression
+        Temperature, K.
+    T_ref : pyomo Param or expression
+        Reference temperature, K.
+
+    Returns
+    -------
+    pyomo expression
+        pK, dimensionless.
+    """
+    R = Constants.gas_constant
+    return rblock.k_eq_pK_ref - (
+        rblock.k_eq_dH * (1 / T_ref - 1 / T) + rblock.k_eq_dCp * (T_ref / T - 1 + log(T / T_ref))
+    ) / (R * _ln(10))
 
 
 class KwBanduraLvov(KaConstant):
@@ -974,13 +1010,7 @@ def liquid_config(path: str | PathLike | None = None) -> dict[str, Any]:
                 },
             }
         },
-        "base_units": {
-            "time": pyunits.s,
-            "length": pyunits.m,
-            "mass": pyunits.kg,
-            "amount": pyunits.mol,
-            "temperature": pyunits.K,
-        },
+        "base_units": BASE_UNITS,
         "state_definition": FcTP,
         "state_bounds": {
             "flow_mol_comp": (0, 1, 1e4, pyunits.mol / pyunits.s),

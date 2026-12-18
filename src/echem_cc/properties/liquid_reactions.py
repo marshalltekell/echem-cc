@@ -1,0 +1,628 @@
+r"""Kinetic reactions of the aqueous quinone electrolyte (verdox_pilot reference §2, §3, §11, §12.1).
+
+Built on the IDAES ``GenericReactionParameterBlock`` with rate reactions, for the liquid
+property package :mod:`echem_cc.properties.liquid`. Parameter values are read from a CSV
+(``data/liquid_reaction_parameters.csv`` by default) by :func:`liquid_reaction_config`.
+Every rate constant and equilibrium constant is an expression in the state-block
+temperature T.
+
+Rate reactions
+--------------
+R1--R3 (comproportionation), R7 (CO2 hydration), R8 (CO2 + OH-) and R11--R14
+(nucleophilic capture). The fast acid--base reactions R4--R6, R9 and R10 are inherent
+equilibria of the liquid package, and the hydroxide routes R15--R17 depend on them (§11.3,
+§11.4). Each rate is mass action, per liquid volume (mol m^-3 s^-1), with the reverse rate
+set by the equilibrium constant so that the rate is zero at equilibrium (§3):
+
+.. math::
+
+   r_j = k_{j,f}\Big(\prod_{i\in R_j}c_i^{\nu_{ij}}
+   - \frac{1}{K_j}\prod_{i\in P_j}c_i^{\nu_{ij}}\Big)
+
+Activity is ideal (SIT = 0, all γ_i = 1), so K_j = K_{j,0} and k'_{j,f} = k_{j,f} (§3.1.1).
+
+Thermodynamic closures
+----------------------
+Ka5, Ka6 and the quotient constant of R10, K10 / C_H2O, are the ``log_k_eq`` of the liquid
+state block; they are not defined again here (§11.1, §11.2):
+
+.. math::
+
+   K_2 = K_1K_{a,6}, \quad K_3 = K_1K_{a,5}K_{a,6}, \quad
+   K_7 = \frac{K_{a,7}}{C_{\mathrm{H_2O}}}, \quad
+   K_8 = \frac{K_7}{K_{10}/C_{\mathrm{H_2O}}} = \frac{K_{a,7}}{K_{10}}
+"""
+
+from os import PathLike
+from pathlib import Path
+from typing import Any
+
+from idaes.core.util.constants import Constants
+from idaes.core.util.misc import set_param_from_config
+from idaes.models.properties.modular_properties.base.generic_reaction import (
+    ConcentrationForm,
+)
+from idaes.models.properties.modular_properties.base.utility import (
+    get_concentration_term,
+)
+from pyomo.environ import Var, exp, log
+from pyomo.environ import units as pyunits
+
+from echem_cc.properties.liquid import (
+    _LN_M3_PER_L,
+    BASE_UNITS,
+    SOLVENT,
+    DensMolWater,
+    KaClarkeGlew,
+    pk_clarke_glew,
+)
+from echem_cc.properties.parameters import read_parameters
+
+DEFAULT_PARAMETERS = Path(__file__).parent / "data" / "liquid_reaction_parameters.csv"
+"""Path: default liquid reaction parameter CSV."""
+
+
+def _units(rblock: Any) -> Any:
+    """Derived units of the reaction parameter block."""
+    return rblock.parent_block().get_metadata().derived_units
+
+
+def _reactant_order(config: Any) -> int:
+    """Sum of the reactant stoichiometric coefficients (overall forward order)."""
+    return sum(-nu for nu in config.stoichiometry.values() if nu < 0)
+
+
+def _delta_nu(b: Any, r_idx: str) -> int:
+    """Sum of the stoichiometric coefficients of a reaction (products minus reactants)."""
+    return sum(nu for (r, _, _), nu in b.params.rate_reaction_stoichiometry.items() if r == r_idx)
+
+
+def _conc_h2o(b: Any, T: Any) -> Any:
+    """Neat-water concentration C_H2O(T) (mol m^-3) from the liquid state block (§12.1)."""
+    state = b.state_ref
+    return DensMolWater.return_expression(state, state.params.get_component(SOLVENT), T)
+
+
+# -----------------------------------------------------------------------------
+# Rate constants
+class RateConstant:
+    r"""Temperature-independent forward rate constant (§11.1, §11.2, §12.1); R1--R3, R11--R14.
+
+    .. math::
+
+       k_{j,f} = \mathrm{constant}
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create k_f on the reaction block, in (m^3 mol^-1)^(n-1) s^-1 for forward order n.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        u = _units(rblock)
+        order = _reactant_order(config)
+        rblock.k_f = Var(units=u.DENSITY_MOLE ** (1 - order) / u.TIME, doc="Forward rate constant")
+        set_param_from_config(rblock, param="k_f", config=config)
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return k_f.
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo Var
+            Forward rate constant, (m^3 mol^-1)^(n-1) s^-1.
+        """
+        return rblock.k_f
+
+
+class ArrheniusRef:
+    r"""Forward rate constant, Arrhenius about T_ref (§12.1, Wang et al. 2010); R8.
+
+    .. math::
+
+       k(T) = k_\mathrm{ref}\exp\!\left[-\frac{E_a}{R}\left(\frac{1}{T}
+       - \frac{1}{T_\mathrm{ref}}\right)\right]
+
+    T_ref is the ``temperature_ref`` of the liquid property package.
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create k_ref ((m^3 mol^-1)^(n-1) s^-1) and E_a (J mol^-1) on the reaction block.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        u = _units(rblock)
+        order = _reactant_order(config)
+        rblock.k_ref = Var(units=u.DENSITY_MOLE ** (1 - order) / u.TIME, doc="k at T_ref")
+        set_param_from_config(rblock, param="k_ref", config=config)
+        rblock.energy_activation = Var(units=u.ENERGY_MOLE, doc="Activation energy")
+        set_param_from_config(rblock, param="energy_activation", config=config)
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return k(T).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Forward rate constant, (m^3 mol^-1)^(n-1) s^-1.
+        """
+        Tr = b.state_ref.params.temperature_ref
+        R = Constants.gas_constant
+        return rblock.k_ref * exp(-rblock.energy_activation / R * (1 / T - 1 / Tr))
+
+
+class ArrheniusRefWater(ArrheniusRef):
+    r"""CO2 hydration forward rate constant with explicit water (§11.1, §12.1); R7.
+
+    The apparent pseudo-first-order constant k_7f^app follows :class:`ArrheniusRef` and is
+    divided by the neat-water concentration:
+
+    .. math::
+
+       k_{7,f} = \frac{k_{7,f}^\mathrm{app}(T)}{C_{\mathrm{H_2O}}(T)}
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create k_ref (s^-1) and E_a (J mol^-1) of k_7f^app on the reaction block.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        u = _units(rblock)
+        rblock.k_ref = Var(units=1 / u.TIME, doc="Apparent k at T_ref")
+        set_param_from_config(rblock, param="k_ref", config=config)
+        rblock.energy_activation = Var(units=u.ENERGY_MOLE, doc="Activation energy")
+        set_param_from_config(rblock, param="energy_activation", config=config)
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return k_7f (m^3 mol^-1 s^-1).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Forward rate constant, m^3 mol^-1 s^-1.
+        """
+        return ArrheniusRef.return_expression(b, rblock, r_idx, T) / _conc_h2o(b, T)
+
+
+# -----------------------------------------------------------------------------
+# Rate forms
+class ReversibleMassAction:
+    r"""Reversible mass-action rate with the reverse rate set by K (§3); base class.
+
+    .. math::
+
+       r_j = k_{j,f}\Big(\prod_{i\in R_j}c_i^{\nu_{ij}}
+       - \frac{1}{K_j}\prod_{i\in P_j}c_i^{\nu_{ij}}\Big)
+
+    c_i are the true molar concentrations (mol m^-3). K_j has units (mol m^-3)^Δν, where Δν
+    is the sum of the stoichiometric coefficients. Subclasses give ln(K_j / (mol m^-3)^Δν)
+    in :meth:`log_k_eq`.
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create no parameters.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+
+    @staticmethod
+    def log_k_eq(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return ln(K_j / (mol m^-3)^Δν).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Dimensionless log equilibrium constant.
+
+        Raises
+        ------
+        NotImplementedError
+            Always; subclasses define K_j.
+        """
+        raise NotImplementedError
+
+    @classmethod
+    def k_eq(cls, b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return K_j ((mol m^-3)^Δν).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Equilibrium constant, (mol m^-3)^Δν.
+        """
+        u = _units(rblock)
+        return exp(cls.log_k_eq(b, rblock, r_idx, T)) * u.DENSITY_MOLE ** _delta_nu(b, r_idx)
+
+    @classmethod
+    def return_expression(cls, b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return r_j (mol m^-3 s^-1).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Net reaction rate, mol m^-3 s^-1.
+        """
+        c = get_concentration_term(b, r_idx)
+        fwd = 1
+        bwd = 1
+        for (r, p, j), nu in b.params.rate_reaction_stoichiometry.items():
+            if r != r_idx or nu == 0:
+                continue
+            term = c[p, j] if abs(nu) == 1 else c[p, j] ** abs(nu)
+            if nu < 0:
+                fwd = fwd * term
+            else:
+                bwd = bwd * term
+        return b.k_rxn[r_idx] * (fwd - bwd / cls.k_eq(b, rblock, r_idx, T))
+
+
+class KConstant(ReversibleMassAction):
+    r"""Temperature-independent equilibrium constant (§11.1, §12.1); R11--R14.
+
+    .. math::
+
+       K_j = \mathrm{constant}
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create K_j ((mol m^-3)^Δν) on the reaction block.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        u = _units(rblock)
+        dnu = sum(config.stoichiometry.values())
+        rblock.k_eq_ref = Var(units=u.DENSITY_MOLE**dnu, doc="Equilibrium constant")
+        set_param_from_config(rblock, param="k_eq_ref", config=config)
+
+    @staticmethod
+    def log_k_eq(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return ln(K_j / (mol m^-3)^Δν).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Dimensionless log equilibrium constant.
+        """
+        u = _units(rblock)
+        return log(rblock.k_eq_ref / u.DENSITY_MOLE ** _delta_nu(b, r_idx))
+
+
+class KComproportionation(ReversibleMassAction):
+    r"""Comproportionation equilibrium constants from the redox potentials (§11.2); R1--R3.
+
+    .. math::
+
+       K_1 = \exp\!\Big[\frac{F(E_1-E_2)}{RT}\Big], \qquad
+       K_2 = K_1K_{a,6}, \qquad K_3 = K_1K_{a,5}K_{a,6}
+
+    E_1 and E_2 are parameters of the reaction that has ``k_eq_E1`` and ``k_eq_E2`` in its
+    ``parameter_data`` (R1); R2 and R3 name it as ``k_eq_redox``. The acid dissociation
+    constants are the ``log_k_eq`` of the liquid inherent reactions listed in
+    ``k_eq_acids``.
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create E_1 and E_2 (V) on the reaction block if given in ``parameter_data``.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        if "k_eq_E1" in config.parameter_data:
+            for e in ("E1", "E2"):
+                rblock.add_component(f"k_eq_{e}", Var(units=pyunits.V, doc=f"Potential {e}"))
+                set_param_from_config(rblock, param=f"k_eq_{e}", config=config)
+
+    @staticmethod
+    def log_k_eq(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return ln(K_j / (mol m^-3)^Δν).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Dimensionless log equilibrium constant.
+        """
+        data = b.params.config.rate_reactions[r_idx].parameter_data
+        redox = rblock
+        if "k_eq_redox" in data:
+            redox = getattr(b.params, "reaction_" + data["k_eq_redox"])
+        F = Constants.faraday_constant
+        R = Constants.gas_constant
+        ln_k1 = F * (redox.k_eq_E1 - redox.k_eq_E2) / (R * T)
+        return ln_k1 + sum(b.state_ref.log_k_eq[a] for a in data.get("k_eq_acids", ()))
+
+
+class KHydration(ReversibleMassAction):
+    r"""CO2 hydration equilibrium constant with explicit water (§3, §11.1, §12.1); R7.
+
+    pKa7 follows Clarke and Glew (:func:`~echem_cc.properties.liquid.pk_clarke_glew`):
+
+    .. math::
+
+       K_7 = \frac{K_{a,7}}{C_{\mathrm{H_2O}}}, \qquad
+       K_{a,7} = 10^{-\mathrm{p}K_{a,7}(T)} \times 10^3\ \mathrm{mol\ m^{-3}}
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create pK_ref, Δ_r H and Δ_r C_p of pKa7 (see :class:`KaClarkeGlew`).
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        KaClarkeGlew.build_parameters(rblock, config)
+
+    @staticmethod
+    def log_k_eq(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return ln K_7 (dimensionless).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block of R7.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Dimensionless log equilibrium constant.
+        """
+        u = _units(rblock)
+        pK = pk_clarke_glew(rblock, T, b.state_ref.params.temperature_ref)
+        ln_ka7 = -pK * log(10) + _LN_M3_PER_L
+        return ln_ka7 - log(_conc_h2o(b, T) / u.DENSITY_MOLE)
+
+
+class KHydroxide(ReversibleMassAction):
+    r"""CO2 + OH- equilibrium constant by detailed balance, R8 = R7 - R10 (§11.1).
+
+    .. math::
+
+       K_8 = \frac{K_7}{K_{10}/C_{\mathrm{H_2O}}} = \frac{K_{a,7}}{K_{10}}
+
+    K_7 is :class:`KHydration` of the reaction named ``k_eq_hydration`` (R7) and
+    K_10 / C_H2O is the ``log_k_eq`` of the liquid inherent reaction R10.
+    """
+
+    @staticmethod
+    def log_k_eq(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return ln(K_8 / m^3 mol^-1).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Dimensionless log equilibrium constant.
+        """
+        data = b.params.config.rate_reactions[r_idx].parameter_data
+        r7 = data["k_eq_hydration"]
+        ln_k7 = KHydration.log_k_eq(b, getattr(b.params, "reaction_" + r7), r7, T)
+        return ln_k7 - b.state_ref.log_k_eq["R10"]
+
+
+# -----------------------------------------------------------------------------
+RATE_REACTIONS = {
+    "R1": {"Q": -1, "Q_2-": -1, "Q_-": 2},
+    "R2": {"Q": -1, "QH_-": -1, "Q_-": 2, "H_+": 1},
+    "R3": {"Q": -1, "QH2": -1, "Q_-": 2, "H_+": 2},
+    "R7": {"CO2": -1, "H2O": -1, "H_+": 1, "HCO3_-": 1},
+    "R8": {"CO2": -1, "OH_-": -1, "HCO3_-": 1},
+    "R11": {"Q_2-": -1, "CO2": -1, "Q(CO2)_2-": 1},
+    "R12": {"Q(CO2)_2-": -1, "CO2": -1, "Q(CO2)2_2-": 1},
+    "R13": {"Q_-": -1, "CO2": -1, "Q(CO2)_-": 1},
+    "R14": {"Q(CO2)_-": -1, "CO2": -1, "Q(CO2)2_-": 1},
+}
+"""dict: rate reaction name to stoichiometry (§2)."""
+
+
+def liquid_reaction_config(path: str | PathLike | None = None) -> dict[str, Any]:
+    """Build the ``GenericReactionParameterBlock`` configuration from a parameter CSV.
+
+    Use as ``GenericReactionParameterBlock(property_package=liq, **liquid_reaction_config())``
+    with ``liq`` built from :func:`~echem_cc.properties.liquid.liquid_config`.
+
+    Parameters
+    ----------
+    path : str or os.PathLike, optional
+        Parameter CSV; defaults to :data:`DEFAULT_PARAMETERS`.
+
+    Returns
+    -------
+    dict
+        Configuration with ``base_units`` and ``rate_reactions``.
+
+    Raises
+    ------
+    KeyError
+        If a required parameter is missing from the CSV.
+    """
+    par = read_parameters(DEFAULT_PARAMETERS if path is None else path)
+    methods = {
+        "R1": (RateConstant, KComproportionation, {"k_eq_E1": par["E1"], "k_eq_E2": par["E2"]}),
+        "R2": (RateConstant, KComproportionation, {"k_eq_redox": "R1", "k_eq_acids": ("R6",)}),
+        "R3": (
+            RateConstant,
+            KComproportionation,
+            {"k_eq_redox": "R1", "k_eq_acids": ("R5", "R6")},
+        ),
+        "R7": (
+            ArrheniusRefWater,
+            KHydration,
+            {
+                "k_ref": par["kref_k7f_app"],
+                "energy_activation": par["Ea_k7f_app"],
+                "k_eq_pK_ref": par["pK_pKa7"],
+                "k_eq_dH": par["dH_pKa7"],
+                "k_eq_dCp": par["dCp_pKa7"],
+            },
+        ),
+        "R8": (
+            ArrheniusRef,
+            KHydroxide,
+            {
+                "k_ref": par["kref_k8f"],
+                "energy_activation": par["Ea_k8f"],
+                "k_eq_hydration": "R7",
+            },
+        ),
+    }
+    for r in ("R1", "R2", "R3"):
+        methods[r][2]["k_f"] = par[f"k{r[1:]}f"]
+    for r in ("R11", "R12", "R13", "R14"):
+        n = r[1:]
+        methods[r] = (RateConstant, KConstant, {"k_f": par[f"k{n}f"], "k_eq_ref": par[f"K{n}"]})
+
+    rate_reactions = {
+        r: {
+            "stoichiometry": {("Liq", j): nu for j, nu in RATE_REACTIONS[r].items()},
+            "rate_constant": methods[r][0],
+            "rate_form": methods[r][1],
+            "concentration_form": ConcentrationForm.molarity,
+            "parameter_data": methods[r][2],
+        }
+        for r in RATE_REACTIONS
+    }
+    return {"base_units": BASE_UNITS, "rate_reactions": rate_reactions}
