@@ -59,3 +59,18 @@ def test_diffusivity(state):
 
 def test_density(state):
     assert value(state.dens_mol_phase["Vap"]) == pytest.approx(101325 / (8.314462618 * 298.15))
+
+
+@pytest.mark.parametrize(
+    "T, lam",
+    [(200.0, 18.5e-3), (300.0, 26.4e-3), (400.0, 33.5e-3), (500.0, 39.9e-3)],
+)
+def test_thermal_conductivity(state, T, lam):
+    # CRC 97th ed. p. 6-252: air at 100 kPa, W m-1 K-1
+    state.temperature.value = T
+    assert value(state.therm_cond_phase["Vap"]) == pytest.approx(lam, rel=1e-2)
+
+
+def test_thermal_conductivity_units(state):
+    assert_units_equivalent(state.therm_cond_phase["Vap"], pyunits.W / pyunits.m / pyunits.K)
+    assert_units_consistent(state)

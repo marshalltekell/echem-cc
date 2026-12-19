@@ -13,6 +13,14 @@ Properties
      \mu_g = \mu_{0,g}\left(\frac{T}{300\ \mathrm{K}}\right)^{3/2}
      \frac{300\ \mathrm{K} + S_g}{T + S_g}
 
+- Thermal conductivity of the gas (air), Sutherland form fitted to CRC 97th ed. p. 6-252
+  (Huber and Harvey; air at 100 kPa, 200-500 K), with lambda_0 the tabulated 300 K value:
+
+  .. math::
+
+     \lambda_G = \lambda_{0,G}\left(\frac{T}{300\ \mathrm{K}}\right)^{3/2}
+     \frac{300\ \mathrm{K} + S_\lambda}{T + S_\lambda}
+
 - Gas diffusivity of CO2 and O2, power law in T at 1 atm (§12.1), scaled inversely with
   pressure (§4):
 
@@ -94,6 +102,59 @@ class ViscositySutherland:
         T = b.temperature
         T0 = 300 * pyunits.K
         return pobj.visc_d_mu0 * (T / T0) ** 1.5 * (T0 + pobj.visc_d_S) / (T + pobj.visc_d_S)
+
+
+class ThermCondSutherland:
+    r"""Gas thermal conductivity, Sutherland form (CRC p. 6-252 fit); ``therm_cond_phase``.
+
+    .. math::
+
+       \lambda_G = \lambda_{0,G}\left(\frac{T}{300\ \mathrm{K}}\right)^{3/2}
+       \frac{300\ \mathrm{K} + S_\lambda}{T + S_\lambda}
+    """
+
+    @staticmethod
+    def build_parameters(pobj: PhaseData) -> None:
+        """Create the Sutherland parameters on the phase.
+
+        Parameters
+        ----------
+        pobj : idaes.core.base.phases.PhaseData
+            Vapor phase object; gets ``therm_cond_lambda0`` (W m^-1 K^-1) and
+            ``therm_cond_S`` (K).
+        """
+        pobj.therm_cond_lambda0 = Var(
+            units=pyunits.W / pyunits.m / pyunits.K, doc="Thermal conductivity at 300 K"
+        )
+        set_param_from_config(pobj, param="therm_cond_lambda0")
+        pobj.therm_cond_S = Var(units=pyunits.K, doc="Sutherland constant")
+        set_param_from_config(pobj, param="therm_cond_S")
+
+    @staticmethod
+    def return_expression(b: Any, p: str) -> Any:
+        """Return lambda_G (W m^-1 K^-1).
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        p : str
+            Phase name.
+
+        Returns
+        -------
+        pyomo expression
+            Thermal conductivity, W m^-1 K^-1.
+        """
+        pobj = b.params.get_phase(p)
+        T = b.temperature
+        T0 = 300 * pyunits.K
+        return (
+            pobj.therm_cond_lambda0
+            * (T / T0) ** 1.5
+            * (T0 + pobj.therm_cond_S)
+            / (T + pobj.therm_cond_S)
+        )
 
 
 class DiffusPowerLaw:
@@ -272,7 +333,13 @@ def vapor_config(path: str | PathLike | None = None) -> dict[str, Any]:
                 "type": VaporPhase,
                 "equation_of_state": Ideal,
                 "visc_d_phase": ViscositySutherland,
-                "parameter_data": {"visc_d_mu0": par["mu0_g"], "visc_d_S": par["S_g"]},
+                "therm_cond_phase": ThermCondSutherland,
+                "parameter_data": {
+                    "visc_d_mu0": par["mu0_g"],
+                    "visc_d_S": par["S_g"],
+                    "therm_cond_lambda0": par["lambda0_g"],
+                    "therm_cond_S": par["S_lambda_g"],
+                },
             }
         },
         "base_units": {

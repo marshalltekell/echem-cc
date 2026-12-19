@@ -5,6 +5,8 @@ mw_CO2,0.04401,kg mol-1,CO2 molar mass
 mw_H2O,0.01802,kg mol-1,H2O molar mass
 mu0_g,1.856E-05,Pa s,mu_g Sutherland (air) at 300 K (CRC 6-241 fit)
 S_g,119.1,K,mu_g Sutherland constant
+lambda0_g,0.0264,W m-1 K-1,lambda_g (air) at 300 K and 100 kPa (CRC 6-252)
+S_lambda_g,162.1,K,lambda_g Sutherland constant (CRC 6-252 fit over 200-500 K)
 D20_CO2_g,1.60E-05,m2 s-1,D_CO2_g at 293.15 K and 1 atm (CO2-air; CRC 6-259)
 m_CO2_g,1.883,-,D_CO2_g exponent: (T / 293.15 K)^m
 D20_O2_g,2.02E-05,m2 s-1,D_O2_g at 293.15 K and 1 atm (N2-O2; CRC 6-259)
