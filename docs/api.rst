@@ -31,6 +31,9 @@ Mass transfer
 .. automodule:: echem_cc.mass_transfer.enhancement
    :members:
 
+.. automodule:: echem_cc.mass_transfer.heat_transfer
+   :members:
+
 Unit models
 -----------
 
