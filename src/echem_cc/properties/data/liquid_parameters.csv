@@ -73,6 +73,10 @@ cp1_w,-2.9168312,J kg-1 K-2,cp_w cp1
 cp2_w,7.2087223E-02,J kg-1 K-3,cp_w cp2
 cp3_w,-7.1703378E-04,J kg-1 K-4,cp_w cp3
 cp4_w,2.8499291E-06,J kg-1 K-5,cp_w cp4
+dHvap_w,43987.9,J mol-1,Water enthalpy of vaporization at T_ref = 298.15 K: 2441.7 kJ kg-1 times mw_H2O (CRC 6-5 IAPWS-95)
+cpig1_w,3.47,-,H2O ideal-gas cp / R constant term (Hilliard 1998; equal to cp1_H2O of vapor_parameters.csv)
+cpig2_w,1.45E-03,K-1,H2O ideal-gas cp / R T term
+cpig3_w,0.121E+05,K2,H2O ideal-gas cp / R T^-2 term
 A_mu,-10.2602,-,mu_sol Vogel: ln(mu / Pa s) = A + B / (T - C) (CRC 6-1 fit)
 B_mu,458.24,K,mu_sol Vogel B
 C_mu,156.54,K,mu_sol Vogel C

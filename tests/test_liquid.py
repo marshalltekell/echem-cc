@@ -17,10 +17,14 @@ from echem_cc.properties.liquid import (
     charges,
     conc_supporting_electrolyte,
     cp_mass_water,
+    dens_mass_water,
+    dens_mass_water_dT,
     liquid_config,
     scale_log_concentrations,
 )
 from echem_cc.properties.parameters import read_parameters
+from echem_cc.properties.vapor import DEFAULT_PARAMETERS as VAPOR_PARAMETERS
+from echem_cc.properties.vapor import vapor_config
 
 MW_W = 0.018015268
 PROPS = (
@@ -111,6 +115,103 @@ def test_henry(state):
     to_kpc = 1e5 * MW_W / 997.047
     assert value(state.henry["Liq", "CO2"]) == pytest.approx(1629 * to_kpc, rel=1e-5)
     assert value(state.henry["Liq", "O2"]) == pytest.approx(44200 * to_kpc, rel=1e-3)
+
+
+R = 8.31446261815324
+
+
+def _ln_henry_x(s, j: str) -> float:
+    # ln of the mole-fraction Henry's constant: Kpc rho_sol / M_w
+    rho = value(dens_mass_water(s.params.H2O, s.temperature))
+    return math.log(value(s.henry["Liq", j]) * rho / MW_W)
+
+
+@pytest.mark.parametrize("j", ["CO2", "O2"])
+@pytest.mark.parametrize("T", [278.15, 298.15, 313.15, 333.15, 353.15])
+def test_heat_of_solution(j, T):
+    # Solubility K = 1/H_x: d ln K/d(1/T) = -dh_sol/R (central difference in 1/T)
+    s = _state(T).fs.sb[0]
+    dh = value(s.dh_sol_comp[j])
+    d = 1e-8
+    lnK = []
+    for inv in (1 / T + d, 1 / T - d):
+        s.temperature.fix(1 / inv)
+        lnK.append(-_ln_henry_x(s, j))
+    assert (lnK[0] - lnK[1]) / (2 * d) == pytest.approx(-dh / R, rel=1e-6)
+    assert_units_consistent(s.dh_sol_comp)
+
+
+@pytest.mark.parametrize("T", [298.15, 333.15])
+def test_heat_of_solution_basis(T):
+    # Kpc = H_x M_w / rho_sol adds R T^2 d ln(rho_sol)/dT to the slope; dh_sol excludes it
+    s = _state(T).fs.sb[0]
+    d = 1e-8
+    lnK = []
+    for inv in (1 / T + d, 1 / T - d):
+        s.temperature.fix(1 / inv)
+        lnK.append(-math.log(value(s.henry["Liq", "CO2"])))
+    s.temperature.fix(T)
+    rho = value(dens_mass_water(s.params.H2O, s.temperature))
+    drho = value(dens_mass_water_dT(s.params.H2O, s.temperature))
+    dh_kpc = -R * (lnK[0] - lnK[1]) / (2 * d)
+    expected = value(s.dh_sol_comp["CO2"]) + R * T**2 * drho / rho
+    assert dh_kpc == pytest.approx(expected, rel=1e-6)
+
+
+def test_heat_of_solution_literature():
+    # dh_sol at 25 C: CO2 -19.5 kJ mol-1 (-R B), O2 -12.1 kJ mol-1 (CRC 5-134 fit)
+    s = _state().fs.sb[0]
+    assert value(s.dh_sol_comp["CO2"]) == pytest.approx(-R * 2350, rel=1e-9)
+    assert value(s.dh_sol_comp["O2"]) == pytest.approx(-12114, rel=1e-3)
+
+
+# CRC 6-5 (IAPWS-95), enthalpy of vaporization of water at saturation: t (C), kJ kg-1, rel tol
+DH_VAP = (
+    (25, 2441.7, 2e-5),
+    (40, 2406.0, 5e-4),
+    (60, 2357.7, 2e-3),
+    (80, 2308.0, 3e-3),
+    (100, 2256.4, 6e-3),
+)
+
+
+@pytest.mark.parametrize("t, dh, tol", DH_VAP)
+def test_latent_heat_crc(t, dh, tol):
+    s = _state(t + 273.15).fs.sb[0]
+    assert value(s.dh_vap_H2O) == pytest.approx(dh * 1e3 * MW_W, rel=tol)
+    assert_units_consistent(s.dh_vap_H2O)
+
+
+def test_latent_heat_cp_coefficients():
+    # The H2O ideal-gas cp of the liquid CSV equals that of the vapor CSV
+    liq = read_parameters(DEFAULT_PARAMETERS)
+    vap = read_parameters(VAPOR_PARAMETERS)
+    for i in ("1", "2", "3"):
+        assert liq[f"cpig{i}_w"][0] == vap[f"cp{i}_H2O"][0]
+        assert str(liq[f"cpig{i}_w"][1]) == str(vap[f"cp{i}_H2O"][1])
+
+
+@pytest.mark.parametrize("T", [278.15, 298.15, 323.15, 353.15, 373.15])
+def test_latent_heat_definition(T):
+    # dh_vap = dh_vap(T_ref) + h_ig(T) - h_liq(T), h_ig from the vapor package
+    m = _state(T)
+    s = m.fs.sb[0]
+    m.fs.vap = GenericParameterBlock(**vapor_config())
+    m.fs.vsb = m.fs.vap.build_state_block([0], defined_state=True)
+    v = m.fs.vsb[0]
+    v.temperature.fix(T)
+    h_ig = value(v.enth_mol_phase_comp["Vap", "H2O"])
+    h_liq = value(s.enth_mol_phase_comp["Liq", "H2O"])
+    dh_ref = read_parameters(DEFAULT_PARAMETERS)["dHvap_w"][0]
+    assert value(s.dh_vap_H2O) == pytest.approx(dh_ref + h_ig - h_liq, rel=1e-12)
+    # d(dh_vap)/dT = cp_ig - cp_liq (central difference)
+    cp = value(v.cp_mol_phase_comp["Vap", "H2O"]) - value(s.cp_mol_phase_comp["Liq", "H2O"])
+    d = 1e-3
+    dh = []
+    for Ti in (T + d, T - d):
+        s.temperature.fix(Ti)
+        dh.append(value(s.dh_vap_H2O))
+    assert (dh[0] - dh[1]) / (2 * d) == pytest.approx(cp, rel=1e-7)
 
 
 def test_water_activity(state):

@@ -38,6 +38,9 @@ Properties
   SIT = 0.
 - Water vapor pressure, Antoine (§4.1).
 - Henry's constants of CO2 (van't Hoff) and O2 (CRC 5-134), as p = H M_w c / ρ_sol (§4, §4.2).
+- Heats of solution of CO2 and O2 from d ln H/d(1/T) of the Henry's constants, mole-fraction
+  basis (``dh_sol_comp``); latent heat of water, Δ_vap H = h_ig - h, with Δ_vap H at T_ref
+  from the CSV (``dh_vap_H2O``). See :class:`DiluteAqueous`.
 - Liquid viscosity (Vogel), surface tension (quadratic) and Stokes--Einstein diffusivities
   (§12.1).
 - Heat capacity and enthalpy of a water-like solution: every component takes the specific
@@ -86,6 +89,7 @@ from echem_cc.properties.sit import (
     osmotic_excess,
     permittivity_water,
 )
+from echem_cc.properties.vapor import CpMolIG, EnthMolIG
 
 DEFAULT_PARAMETERS = Path(__file__).parent / "data" / "liquid_parameters.csv"
 """Path: default liquid parameter CSV."""
@@ -396,6 +400,56 @@ class EnthMolWaterLike:
         return cobj.mw * enth_mass_water(cw, T, b.params.temperature_ref)
 
 
+class EnthMolIGWater:
+    r"""Ideal-gas enthalpy of water on the liquid reference; ``enth_mol_ig_comp`` of H2O.
+
+    Liquid water has h = 0 at T_ref (:class:`EnthMolWaterLike`), so the vapor lies
+    Δ_vap H_ref above it at T_ref; c_p,ig is that of the vapor package
+    (:class:`~echem_cc.properties.vapor.CpMolIG`, Hilliard 1998):
+
+    .. math::
+
+       h_\mathrm{ig}(T) = \Delta_\mathrm{vap}H_\mathrm{ref}
+       + \int_{T_\mathrm{ref}}^{T} c_{p,\mathrm{ig}}\,dT
+    """
+
+    @staticmethod
+    def build_parameters(cobj: ComponentData) -> None:
+        """Create Δ_vap H_ref (J mol^-1) and the c_p,ig coefficients on the component.
+
+        Parameters
+        ----------
+        cobj : idaes.core.base.components.ComponentData
+            Water component; gets ``dh_vap_ref`` (J mol^-1) and ``cp_mol_ig_comp_coeff_1``
+            (dimensionless), ``_2`` (K^-1) and ``_3`` (K^2).
+        """
+        EnthMolIG.build_parameters(cobj)
+        if hasattr(cobj, "dh_vap_ref"):
+            return
+        cobj.dh_vap_ref = Var(units=pyunits.J / pyunits.mol, doc="Enthalpy of vaporization")
+        set_param_from_config(cobj, param="dh_vap_ref")
+
+    @staticmethod
+    def return_expression(b: Any, cobj: ComponentData, T: Any) -> Any:
+        """Return h_ig (J mol^-1) relative to liquid water at T_ref.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        cobj : idaes.core.base.components.ComponentData
+            Water component.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Ideal-gas molar enthalpy, J mol^-1.
+        """
+        return cobj.dh_vap_ref + EnthMolIG.return_expression(b, cobj, T)
+
+
 # -----------------------------------------------------------------------------
 # Equation of state
 class DiluteAqueous(Ideal):
@@ -408,7 +462,52 @@ class DiluteAqueous(Ideal):
        \ln a_w = -M_w \sum_{k \ne w} \frac{c_k}{\rho_{sol}}
 
     a_w is the ideal (SIT = 0) water activity of §3.1.5, with 1/M_w = 55.5084 mol kg^-1.
+
+    State-block expressions
+    -----------------------
+    ``dh_sol_comp`` (J mol^-1), indexed by the Henry components (CO2, O2): the heat of
+    solution from the ideal gas to infinite dilution, from the method's ``dh_sol``
+    (:meth:`HenryCO2.dh_sol`, :meth:`HenryO2.dh_sol`). ``dh_vap_H2O`` (J mol^-1): the
+    latent heat of water,
+
+    .. math::
+
+       \Delta_\mathrm{vap}H(T) = h_\mathrm{ig,H_2O}(T) - h_\mathrm{H_2O}(T)
+
+    with h_ig from :class:`EnthMolIGWater` and h from :class:`EnthMolWaterLike`, so
+    dΔ_vap H/dT = c_p,ig - c_p,H2O. Both are ideal-solution values: the temperature
+    dependence of the activity coefficients (excess enthalpy) is not included.
     """
+
+    @staticmethod
+    def common(b: Any, pobj: PhaseData) -> None:
+        """Build ``dh_sol_comp`` and ``dh_vap_H2O`` on the state block.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        pobj : idaes.core.base.phases.PhaseData
+            Liquid phase.
+        """
+        p = pobj.local_name
+        T = b.temperature
+        henry = {
+            j: b.params.get_component(j).config.henry_component[p]["method"]
+            for pp, j in b.params.true_phase_component_set
+            if pp == p and b.params.get_component(j).config.henry_component is not None
+        }
+        b.dh_sol_comp = Expression(
+            list(henry),
+            rule=lambda b, j: henry[j].dh_sol(b, j, T),
+            doc="Heat of solution, ideal gas to infinite dilution",
+        )
+        cw = b.params.get_component(SOLVENT)
+        b.dh_vap_H2O = Expression(
+            expr=EnthMolIGWater.return_expression(b, cw, T)
+            - EnthMolWaterLike.return_expression(b, cw, T),
+            doc="Latent heat of water",
+        )
 
     @staticmethod
     def dens_mol_phase(b: Any, p: str) -> Any:
@@ -571,7 +670,7 @@ class DiluteAqueousSIT(DiluteAqueous):
 
     @staticmethod
     def common(b: Any, pobj: PhaseData) -> None:
-        """Build the SIT expressions on the state block (see the class docstring).
+        """Build the expressions of :meth:`DiluteAqueous.common` and the SIT expressions.
 
         Parameters
         ----------
@@ -580,6 +679,7 @@ class DiluteAqueousSIT(DiluteAqueous):
         pobj : idaes.core.base.phases.PhaseData
             Liquid phase with the SIT parameters.
         """
+        DiluteAqueous.common(b, pobj)
         p = pobj.local_name
         T = b.temperature
         comps = [j for pp, j in b.params.true_phase_component_set if pp == p]
@@ -848,6 +948,34 @@ class HenryCO2:
         H = cobj.henry_Href * exp(-cobj.henry_B * (1 / T - 1 / Tr))
         return _henry_kpc(b, H, T)
 
+    @staticmethod
+    def dh_sol(b: Any, j: str, T: Any) -> Any:
+        r"""Return the heat of solution of CO2 (J mol^-1), from d ln H/d(1/T).
+
+        On the mole-fraction basis of H (equivalently molality), without the ρ_sol(T) of
+        Kpc, which is solution expansion rather than heat; the basis of the heats of
+        reaction. With the solubility K = 1/H:
+
+        .. math::
+
+           \Delta_\mathrm{sol}H = -R\frac{d\ln K}{d(1/T)} = R\frac{d\ln H}{d(1/T)} = -RB
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        j : str
+            Component name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Heat of solution, J mol^-1 (negative: exothermic).
+        """
+        return -Constants.gas_constant * b.params.get_component(j).henry_B
+
 
 class HenryO2:
     r"""O2 Henry's constant from the CRC 5-134 solubility (§4.2, §12.1), as Kpc.
@@ -903,6 +1031,36 @@ class HenryO2:
         Ts = T / (100 * pyunits.K)
         ln_x1 = cobj.henry_coeff_A + cobj.henry_coeff_B / Ts + cobj.henry_coeff_C * log(Ts)
         return _henry_kpc(b, cobj.henry_p0 / exp(ln_x1), T)
+
+    @staticmethod
+    def dh_sol(b: Any, j: str, T: Any) -> Any:
+        r"""Return the heat of solution of O2 (J mol^-1), from d ln X_1/d(1/T).
+
+        Mole-fraction basis, as :meth:`HenryCO2.dh_sol`. With the solubility K = X_1/p°:
+
+        .. math::
+
+           \Delta_\mathrm{sol}H = -R\frac{d\ln X_1}{d(1/T)}
+           = R\left(C\,T - B\cdot 100\ \mathrm{K}\right)
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        j : str
+            Component name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Heat of solution, J mol^-1 (negative: exothermic).
+        """
+        cobj = b.params.get_component(j)
+        return Constants.gas_constant * (
+            cobj.henry_coeff_C * T - cobj.henry_coeff_B * 100 * pyunits.K
+        )
 
 
 # -----------------------------------------------------------------------------
@@ -1987,6 +2145,10 @@ def liquid_config(
             data["dens_kell"] = {f"a{n}": par[f"rho_a{n}"] for n in range(6)}
             data["dens_kell"]["b"] = par["rho_b"]
             data["cp_mass_coeff"] = {f"c{n}": par[f"cp{n}_w"] for n in range(_N_CP)}
+            comp["cp_mol_ig_comp"] = CpMolIG
+            comp["enth_mol_ig_comp"] = EnthMolIGWater
+            data["cp_mol_ig_comp_coeff"] = {i: par[f"cpig{i}_w"] for i in ("1", "2", "3")}
+            data["dh_vap_ref"] = par["dHvap_w"]
             data["pressure_sat_comp_coeff"] = {i: par[f"{i}_w"] for i in ("A", "B", "C")}
         elif z[j] > 0:
             comp.update(type=Cation, charge=z[j])
