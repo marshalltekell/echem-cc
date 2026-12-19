@@ -55,6 +55,8 @@ explicitly; the ``heat_of_reaction`` of ``ControlVolume1DBlock`` covers the rate
 only, and the inherent reactions enter through its ``custom_term``. Q and N_j h_G,j(T_G)
 appear with opposite signs at the same vapor-liquid node pair and cancel in the sum of the
 two balances.
+The initialization adds external heats per unit length to each phase, equal to the heat
+that holds the isothermal solution, and ramps them to 0 (:data:`HEAT_CONTINUATION`).
 
 Column parameters are read from a CSV (``data/packed_absorber_parameters.csv`` by default)
 and the packing parameters from :data:`echem_cc.mass_transfer.packing.DEFAULT_PARAMETERS`.
@@ -174,6 +176,11 @@ E_CONTINUATION = (0.25, 0.5, 0.75, 1.0)
 """tuple of float: steps s of the continuation E = 1 + s (E_target - 1) from physical
 absorption to the enhanced rate."""
 
+HEAT_CONTINUATION = (0.25, 0.5, 0.75, 1.0)
+"""tuple of float: steps s of the continuation from the isothermal to the adiabatic column.
+The external heat of each phase is (1 - s) times the heat that holds the isothermal
+solution."""
+
 
 _PHASE_CONFIG = ConfigBlock()
 _PHASE_CONFIG.declare(
@@ -231,6 +238,9 @@ class PackedAbsorberData(UnitModelBlockData):
     interphase_heat_transfer : pyomo Var
         Gas-to-liquid convective heat Q per unit length, W m^-1, per vapor node; adiabatic
         only.
+    heat_external_vapor, heat_external_liquid : pyomo Param
+        External heat per unit length of each phase, W m^-1, per node; 0 (adiabatic) except
+        during the initialization; adiabatic only.
     co2_capture : pyomo Expression
         Fraction of the CO2 entering with the gas that is absorbed, dimensionless.
     """
@@ -704,8 +714,10 @@ class PackedAbsorberData(UnitModelBlockData):
            E_L = \sum_j N_j\left[h_{G,j}(T_G) - h_{G,j}(T_L) + h_{L,j}(T_L)
            - \Delta_\mathrm{abs}H_j(T_L)\right]
 
-        The vapor volume gets heat -Q and enthalpy transfer E_G at x; the liquid volume gets
-        heat Q and enthalpy transfer E_L at prev(x).
+        The vapor volume gets heat -Q + q_G and enthalpy transfer E_G at x; the liquid volume
+        gets heat Q + q_L and enthalpy transfer E_L at prev(x). q_G and q_L are the external
+        heats per unit length ``heat_external_vapor`` and ``heat_external_liquid``, zero for
+        the adiabatic column; the initialization ramps them from the isothermal values to 0.
         """
         time, vx = self.flowsheet().time, self.vapor_phase.length_domain
         lx = self.liquid_phase.length_domain
@@ -713,6 +725,12 @@ class PackedAbsorberData(UnitModelBlockData):
         self.h_a_e = Var(time, vx, initialize=1e3, units=u.W / u.m**3 / u.K, doc="Volumetric h a_e")
         self.interphase_heat_transfer = Var(
             time, vx, initialize=0, units=u.W / u.m, doc="Gas-to-liquid heat per unit length"
+        )
+        self.heat_external_vapor = Param(
+            time, vx, initialize=0, mutable=True, units=u.W / u.m, doc="External heat, vapor"
+        )
+        self.heat_external_liquid = Param(
+            time, lx, initialize=0, mutable=True, units=u.W / u.m, doc="External heat, liquid"
         )
 
         # Saimpert Eq. 38, k_y a_e form, D_G = D_CO2,g
@@ -737,7 +755,10 @@ class PackedAbsorberData(UnitModelBlockData):
         self._node_constraint("interphase_heat_transfer_eqn", q_rule, doc="Convective heat")
         self._node_constraint(
             "vapor_heat_eqn",
-            lambda b, t, x: b.vapor_phase.heat[t, x] == -b.interphase_heat_transfer[t, x],
+            lambda b, t, x: (
+                b.vapor_phase.heat[t, x]
+                == -b.interphase_heat_transfer[t, x] + b.heat_external_vapor[t, x]
+            ),
             doc="Vapor heat term",
         )
         self._node_constraint(
@@ -751,7 +772,10 @@ class PackedAbsorberData(UnitModelBlockData):
         def liquid_heat_eqn(b: Any, t: Any, x: Any) -> Any:
             if x == lx.last():
                 return Constraint.Skip
-            return b.liquid_phase.heat[t, x] == b.interphase_heat_transfer[t, vx.next(x)]
+            return (
+                b.liquid_phase.heat[t, x]
+                == b.interphase_heat_transfer[t, vx.next(x)] + b.heat_external_liquid[t, x]
+            )
 
         @self.Constraint(time, lx, doc="Liquid enthalpy transfer term")
         def liquid_enthalpy_transfer_eqn(b: Any, t: Any, x: Any) -> Any:
@@ -1052,8 +1076,10 @@ class PackedAbsorberData(UnitModelBlockData):
         4. CO2 and O2 transfer with E = 1, K_ya_e ramped over :data:`K_CONTINUATION`.
         5. Enhancement: E ramped from 1 over :data:`E_CONTINUATION` to the §5.1 value
            (``"model"``) or the user's fixed E.
-        6. Adiabatic only: stages 1-5 run isothermal at ``temperature``; the temperature
-           equations are then replaced by the enthalpy balances.
+        6. Adiabatic only: stages 1-5 run isothermal at ``temperature``. The temperature
+           equations are then replaced by the enthalpy balances, with the external heat of
+           each phase set to the heat that holds the isothermal solution, and that heat is
+           ramped to 0 over :data:`HEAT_CONTINUATION`.
 
         Parameters
         ----------
@@ -1112,8 +1138,11 @@ class PackedAbsorberData(UnitModelBlockData):
             self.enhancement_factor_eqn.activate()
             solve("stage 5 (E model)")
         if self.adiabatic:
-            self._init_energy_balances()
-            solve("stage 6 (energy balances)")
+            q_iso = self._init_energy_balances()
+            for s in HEAT_CONTINUATION:
+                for param, k, q in q_iso:
+                    param[k] = (1 - s) * q
+                solve(f"stage 6 (adiabatic x {s})")
 
         self.vapor_phase.release_state(flags[0], outlvl)
         self.liquid_phase.release_state(flags[1], outlvl)
@@ -1208,21 +1237,45 @@ class PackedAbsorberData(UnitModelBlockData):
         self.interphase_mass_transfer_eqn.activate()
         return k0
 
-    def _init_energy_balances(self) -> None:
-        """Stage 6: evaluate Q and the transfer terms, then switch to the enthalpy balances."""
+    def _init_energy_balances(self) -> list[tuple[Any, Any, float]]:
+        """Stage 6: switch to the enthalpy balances at the isothermal solution.
+
+        Q and the enthalpy transfer terms are evaluated from their equations, the CV heat
+        terms from the enthalpy balances, and the external heats are set to the difference
+        between the CV heat and ∓Q, so the isothermal solution satisfies the adiabatic
+        equations.
+
+        Returns
+        -------
+        list of tuple
+            (external-heat Param, index, isothermal value in W m^-1) of every node.
+        """
         for eqn, var in (
             (self.interphase_heat_transfer_eqn, self.interphase_heat_transfer),
-            (self.vapor_heat_eqn, self.vapor_phase.heat),
             (self.vapor_enthalpy_transfer_eqn, self.vapor_phase.enthalpy_transfer),
-            (self.liquid_heat_eqn, self.liquid_phase.heat),
             (self.liquid_enthalpy_transfer_eqn, self.liquid_phase.enthalpy_transfer),
         ):
             for k, con in eqn.items():
                 calculate_variable_from_constraint(var[k], con)
+        q_iso = []
+        vx = self.vapor_phase.length_domain
+        for cv, param, eqn in (
+            (self.vapor_phase, self.heat_external_vapor, self.vapor_heat_eqn),
+            (self.liquid_phase, self.heat_external_liquid, self.liquid_heat_eqn),
+        ):
+            for t, x in eqn:
+                calculate_variable_from_constraint(cv.heat[t, x], cv.enthalpy_balances[t, x])
+                if cv is self.vapor_phase:
+                    q = value(cv.heat[t, x] + self.interphase_heat_transfer[t, x])
+                else:
+                    q = value(cv.heat[t, x] - self.interphase_heat_transfer[t, vx.next(x)])
+                param[t, x] = q
+                q_iso.append((param, (t, x), q))
         for con in self._temperature_eqns():
             con.deactivate()
         for con in self._energy_eqns():
             con.activate()
+        return q_iso
 
     def _e_model_values(self) -> dict:
         """E of §5.1 evaluated at the current state of each transfer node."""
