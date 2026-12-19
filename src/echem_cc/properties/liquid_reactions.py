@@ -55,6 +55,7 @@ from pyomo.environ import units as pyunits
 from echem_cc.properties.liquid import (
     _LN_M3_PER_L,
     BASE_UNITS,
+    FAST_REACTIONS,
     SOLVENT,
     DensMolWater,
     KaClarkeGlew,
@@ -518,7 +519,8 @@ class KComproportionation(ReversibleMassAction):
        K_2 = K_1K_{a,6}, \qquad K_3 = K_1K_{a,5}K_{a,6}
 
     E_1 and E_2 are parameters of the reaction that has ``k_eq_E1`` and ``k_eq_E2`` in its
-    ``parameter_data`` (R1); R2 and R3 name it as ``k_eq_redox``. The acid dissociation
+    ``parameter_data`` (R1); R2 and R3 name it as ``k_eq_redox``. If R1 is an inherent
+    reaction of the liquid package, ln K_1 is its ``log_k_eq``. The acid dissociation
     constants are the ``log_k_eq`` of the liquid inherent reactions listed in
     ``k_eq_acids``.
     """
@@ -561,12 +563,15 @@ class KComproportionation(ReversibleMassAction):
             Dimensionless log equilibrium constant.
         """
         data = b.params.config.rate_reactions[r_idx].parameter_data
-        redox = rblock
-        if "k_eq_redox" in data:
-            redox = getattr(b.params, "reaction_" + data["k_eq_redox"])
-        F = Constants.faraday_constant
-        R = Constants.gas_constant
-        ln_k1 = F * (redox.k_eq_E1 - redox.k_eq_E2) / (R * T)
+        name = data.get("k_eq_redox", r_idx)
+        if name in b.params.rate_reaction_idx:
+            redox = getattr(b.params, "reaction_" + name)
+            F = Constants.faraday_constant
+            R = Constants.gas_constant
+            ln_k1 = F * (redox.k_eq_E1 - redox.k_eq_E2) / (R * T)
+        else:
+            # R1 is an inherent reaction of the liquid package (FAST_REACTIONS)
+            ln_k1 = b.state_ref.log_k_eq[name]
         return ln_k1 + sum(b.state_ref.log_k_eq[a] for a in data.get("k_eq_acids", ()))
 
 
@@ -660,20 +665,22 @@ class KHydroxide(ReversibleMassAction):
 
 # -----------------------------------------------------------------------------
 RATE_REACTIONS = {
-    "R1": {"Q": -1, "Q_2-": -1, "Q_-": 2},
+    "R1": FAST_REACTIONS["R1"][0],
     "R2": {"Q": -1, "QH_-": -1, "Q_-": 2, "H_+": 1},
     "R3": {"Q": -1, "QH2": -1, "Q_-": 2, "H_+": 2},
     "R7": {"CO2": -1, "H2O": -1, "H_+": 1, "HCO3_-": 1},
     "R8": {"CO2": -1, "OH_-": -1, "HCO3_-": 1},
     "R11": {"Q_2-": -1, "CO2": -1, "Q(CO2)_2-": 1},
     "R12": {"Q(CO2)_2-": -1, "CO2": -1, "Q(CO2)2_2-": 1},
-    "R13": {"Q_-": -1, "CO2": -1, "Q(CO2)_-": 1},
-    "R14": {"Q(CO2)_-": -1, "CO2": -1, "Q(CO2)2_-": 1},
+    "R13": FAST_REACTIONS["R13"][0],
+    "R14": FAST_REACTIONS["R14"][0],
 }
 """dict: rate reaction name to stoichiometry (§2)."""
 
 
-def liquid_reaction_config(path: str | PathLike | None = None) -> dict[str, Any]:
+def liquid_reaction_config(
+    path: str | PathLike | None = None, equilibrium: tuple[str, ...] = ()
+) -> dict[str, Any]:
     """Build the ``GenericReactionParameterBlock`` configuration from a parameter CSV.
 
     Use as ``GenericReactionParameterBlock(property_package=liq, **liquid_reaction_config())``
@@ -683,6 +690,10 @@ def liquid_reaction_config(path: str | PathLike | None = None) -> dict[str, Any]
     ----------
     path : str or os.PathLike, optional
         Parameter CSV; defaults to :data:`DEFAULT_PARAMETERS`.
+    equilibrium : tuple of str, optional
+        Reactions of :data:`~echem_cc.properties.liquid.FAST_REACTIONS` that are inherent
+        equilibria of the liquid package (the same tuple as its ``equilibrium``); they are
+        left out of the rate reactions.
 
     Returns
     -------
@@ -693,7 +704,13 @@ def liquid_reaction_config(path: str | PathLike | None = None) -> dict[str, Any]
     ------
     KeyError
         If a required parameter is missing from the CSV.
+    ValueError
+        If a reaction in ``equilibrium`` is not in
+        :data:`~echem_cc.properties.liquid.FAST_REACTIONS`.
     """
+    unknown = set(equilibrium) - set(FAST_REACTIONS)
+    if unknown:
+        raise ValueError(f"not in FAST_REACTIONS: {sorted(unknown)}")
     par = read_parameters(DEFAULT_PARAMETERS if path is None else path)
     methods = {
         "R1": (RateConstant, KComproportionation, {"k_eq_E1": par["E1"], "k_eq_E2": par["E2"]}),
@@ -742,5 +759,6 @@ def liquid_reaction_config(path: str | PathLike | None = None) -> dict[str, Any]
             "parameter_data": methods[r][2],
         }
         for r in RATE_REACTIONS
+        if r not in equilibrium
     }
     return {"base_units": BASE_UNITS, "rate_reactions": rate_reactions}

@@ -1118,6 +1118,164 @@ class KwBanduraLvov(KaConstant):
         return b.log_k_eq[r_idx] == ln_K10 - ln_C_H2O
 
 
+class KComproportionationEquil:
+    r"""Comproportionation equilibrium constant from the redox potentials (§11.2); R1 as inherent.
+
+    .. math::
+
+       K_1 = \exp\!\Big[\frac{F(E_1-E_2)}{RT}\Big]
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create E_1 and E_2 (V) on the reaction block.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Inherent reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        for e in ("E1", "E2"):
+            rblock.add_component(f"k_eq_{e}", Var(units=pyunits.V, doc=f"Potential {e}"))
+            set_param_from_config(rblock, param=f"k_eq_{e}", config=config)
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return K_1 (dimensionless) from ``log_k_eq``.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        rblock : pyomo Block
+            Reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Equilibrium constant, dimensionless.
+        """
+        return exp(b.log_k_eq[r_idx])
+
+    @staticmethod
+    def return_log_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return the constraint ln K_1 = F(E_1 - E_2)/(RT).
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        rblock : pyomo Block
+            Reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo relational expression
+            Constraint on ``log_k_eq``.
+        """
+        F = Constants.faraday_constant
+        R = Constants.gas_constant
+        return b.log_k_eq[r_idx] == F * (rblock.k_eq_E1 - rblock.k_eq_E2) / (R * T)
+
+    @staticmethod
+    def calculate_scaling_factors(b: Any, rblock: Any) -> int:
+        """Return the default scaling factor of ``log_k_eq``, 1."""
+        return 1
+
+
+class KBindingConstant:
+    r"""Temperature-independent binding constant (§11.1, §12.1); R13 and R14 as inherent.
+
+    .. math::
+
+       K_j = \mathrm{constant}
+
+    K_j has units (mol m^-3)^Δν_j, with Δν_j the sum of the stoichiometric coefficients.
+    """
+
+    @staticmethod
+    def _delta_nu(b: Any, r_idx: str) -> int:
+        """Return Δν_j, the sum of the stoichiometric coefficients of reaction r_idx."""
+        return int(sum(b.params.config.inherent_reactions[r_idx].stoichiometry.values()))
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create K_j ((mol m^-3)^Δν) on the reaction block.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Inherent reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+        dnu = int(sum(config.stoichiometry.values()))
+        u = (pyunits.mol / pyunits.m**3) ** dnu
+        rblock.k_eq_ref = Var(units=u, doc="Equilibrium constant")
+        set_param_from_config(rblock, param="k_eq_ref", config=config)
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return K_j ((mol m^-3)^Δν) from ``log_k_eq``.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        rblock : pyomo Block
+            Reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Equilibrium constant, (mol m^-3)^Δν.
+        """
+        dnu = KBindingConstant._delta_nu(b, r_idx)
+        return exp(b.log_k_eq[r_idx]) * (pyunits.mol / pyunits.m**3) ** dnu
+
+    @staticmethod
+    def return_log_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return the constraint ln(K_j / (mol m^-3)^Δν) = ln(K_j,ref / (mol m^-3)^Δν).
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        rblock : pyomo Block
+            Reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo relational expression
+            Constraint on ``log_k_eq``.
+        """
+        dnu = KBindingConstant._delta_nu(b, r_idx)
+        return b.log_k_eq[r_idx] == log(rblock.k_eq_ref / (pyunits.mol / pyunits.m**3) ** dnu)
+
+    @staticmethod
+    def calculate_scaling_factors(b: Any, rblock: Any) -> int:
+        """Return the default scaling factor of ``log_k_eq``, 1."""
+        return 1
+
+
 class LogPowerLawActivityEquil:
     r"""Log-form equilibrium on activities a_i = γ_i c_i, for SIT = 1 (§3.1.1, §3.1.2).
 
@@ -1175,6 +1333,18 @@ INHERENT = {
     "R10": ({"H2O": -1, "H_+": 1, "OH_-": 1}, KwBanduraLvov),
 }
 """dict: inherent reaction name to (stoichiometry, equilibrium-constant class) (§2)."""
+
+FAST_REACTIONS = {
+    "R1": ({"Q": -1, "Q_2-": -1, "Q_-": 2}, KComproportionationEquil),
+    "R13": ({"Q_-": -1, "CO2": -1, "Q(CO2)_-": 1}, KBindingConstant),
+    "R14": ({"Q(CO2)_-": -1, "CO2": -1, "Q(CO2)2_-": 1}, KBindingConstant),
+}
+"""dict: kinetic reactions (§2) that may be treated as inherent equilibria instead, name to
+(stoichiometry, equilibrium-constant class); see the ``equilibrium`` argument of
+:func:`liquid_config`."""
+
+DEFAULT_REACTION_PARAMETERS = Path(__file__).parent / "data" / "liquid_reaction_parameters.csv"
+"""Path: reaction parameter CSV with E1, E2, K13 and K14."""
 
 
 def charges(par: dict[str, tuple[float, Any]]) -> dict[str, int]:
@@ -1236,7 +1406,10 @@ def conc_supporting_electrolyte(path: str | PathLike | None = None) -> Any:
 
 
 def liquid_config(
-    path: str | PathLike | None = None, sit_path: str | PathLike | None = None
+    path: str | PathLike | None = None,
+    sit_path: str | PathLike | None = None,
+    equilibrium: tuple[str, ...] = (),
+    reaction_path: str | PathLike | None = None,
 ) -> dict[str, Any]:
     """Build the ``GenericParameterBlock`` configuration from the parameter CSVs.
 
@@ -1250,6 +1423,13 @@ def liquid_config(
         Parameter CSV; defaults to :data:`DEFAULT_PARAMETERS`.
     sit_path : str or os.PathLike, optional
         SIT parameter CSV; defaults to :data:`DEFAULT_SIT_PARAMETERS`.
+    equilibrium : tuple of str, optional
+        Reactions of :data:`FAST_REACTIONS` to add as inherent equilibria. Pass the same
+        tuple to :func:`~echem_cc.properties.liquid_reactions.liquid_reaction_config`, which
+        then leaves them out of the rate reactions.
+    reaction_path : str or os.PathLike, optional
+        Reaction parameter CSV with E1, E2, K13 and K14; defaults to
+        :data:`DEFAULT_REACTION_PARAMETERS`.
 
     Returns
     -------
@@ -1261,8 +1441,12 @@ def liquid_config(
     KeyError
         If a required parameter is missing from the CSV.
     ValueError
-        If z_X is not negative.
+        If z_X is not negative, or if a reaction in ``equilibrium`` is not in
+        :data:`FAST_REACTIONS`.
     """
+    unknown = set(equilibrium) - set(FAST_REACTIONS)
+    if unknown:
+        raise ValueError(f"not in FAST_REACTIONS: {sorted(unknown)}")
     par = read_parameters(DEFAULT_PARAMETERS if path is None else path)
     sit = read_parameters(DEFAULT_SIT_PARAMETERS if sit_path is None else sit_path)
     sit_on = sit["SIT"][0] != 0
@@ -1314,6 +1498,15 @@ def liquid_config(
         },
         "R10": {"k_eq_coeff": {name: par[f"{name}_Kw"] for name, _ in KwBanduraLvov._COEFFS}},
     }
+    if equilibrium:
+        rpar = read_parameters(
+            DEFAULT_REACTION_PARAMETERS if reaction_path is None else reaction_path
+        )
+        reaction_data.update(
+            R1={"k_eq_E1": rpar["E1"], "k_eq_E2": rpar["E2"]},
+            R13={"k_eq_ref": rpar["K13"]},
+            R14={"k_eq_ref": rpar["K14"]},
+        )
     inherent = {
         r: {
             "stoichiometry": {("Liq", j): nu for j, nu in stoich.items()},
@@ -1322,7 +1515,10 @@ def liquid_config(
             "concentration_form": ConcentrationForm.molarity,
             "parameter_data": reaction_data[r],
         }
-        for r, (stoich, k_eq) in INHERENT.items()
+        for r, (stoich, k_eq) in {
+            **INHERENT,
+            **{r: FAST_REACTIONS[r] for r in equilibrium},
+        }.items()
     }
 
     phase_data = {

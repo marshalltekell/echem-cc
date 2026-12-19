@@ -1,0 +1,6 @@
+Parameter,Value,Units,Description (no commas)
+D_COL,0.0508,m,Column inner diameter (pilot absorber)
+H_COL,1,m,Packed height (pilot absorber)
+N_ELEM,20,-,Finite elements in the length domain
+HOLDUP,1,-,Liquid holdup: 0 = fixed f_L; 1 = Billet and Schultes 1999 from the liquid inlet
+f_L,0.08,-,Liquid holdup fraction (HOLDUP = 0)

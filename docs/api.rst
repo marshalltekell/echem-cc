@@ -30,3 +30,9 @@ Mass transfer
 
 .. automodule:: echem_cc.mass_transfer.enhancement
    :members:
+
+Unit models
+-----------
+
+.. automodule:: echem_cc.unit_models.packed_absorber
+   :members:
