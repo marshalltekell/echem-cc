@@ -22,6 +22,11 @@ With water an explicit species, R10 carries the neat-water concentration (§3):
 
    \frac{[\mathrm{H^+}][\mathrm{OH^-}]}{[\mathrm{H_2O}]} = \frac{K_{10}}{C_{\mathrm{H_2O}}}
 
+Each inherent reaction has ``dh_rxn`` consistent with its K(T), on the molality basis
+(Δ_r H = -R d ln K°/d(1/T), without the concentration-scale factors ρ_sol^2 and C_H2O):
+van 't Hoff (Δ_r H in the CSV) for R4--R6, R13 and R14, Clarke and Glew for R9, Bandura and
+Lvov for R10 and -F(E_1 - E_2) for R1.
+
 Liquid volume
 -------------
 Solutes take no volume: the molar density is C_H2O / x_H2O, so [H2O] = C_H2O(T) (§3, §12.1).
@@ -197,6 +202,34 @@ def dens_mass_water(cobj: ComponentData, T: Any) -> Any:
     t = T - 273.15 * pyunits.K
     num = sum(getattr(cobj, f"dens_kell_a{n}") * t**n for n in range(6))
     return num / (1 + cobj.dens_kell_b * t)
+
+
+def dens_mass_water_dT(cobj: ComponentData, T: Any) -> Any:
+    r"""Return dρ_sol/dT of the Kell (1975) water density (kg m^-3 K^-1).
+
+    With N = Σ a_n t^n and D = 1 + b t, t = T - 273.15 K:
+
+    .. math::
+
+       \frac{d\rho_{sol}}{dT} = \frac{N'D - N b}{D^2}, \qquad N' = \sum_{n=1}^{5} n a_n t^{n-1}
+
+    Parameters
+    ----------
+    cobj : idaes.core.base.components.ComponentData
+        Water component with the Kell coefficients.
+    T : pyomo Var
+        Temperature, K.
+
+    Returns
+    -------
+    pyomo expression
+        Temperature derivative of the water density, kg m^-3 K^-1.
+    """
+    t = T - 273.15 * pyunits.K
+    num = sum(getattr(cobj, f"dens_kell_a{n}") * t**n for n in range(6))
+    dnum = sum(n * getattr(cobj, f"dens_kell_a{n}") * t ** (n - 1) for n in range(1, 6))
+    den = 1 + cobj.dens_kell_b * t
+    return (dnum * den - num * cobj.dens_kell_b) / den**2
 
 
 def _rho(b: Any, T: Any) -> Any:
@@ -1033,17 +1066,22 @@ class DiffusStokesEinstein:
 _LN_M3_PER_L = _ln(1e3)
 
 
-class KaConstant:
-    r"""Temperature-independent acid dissociation constant (§11, §12.1); R4--R6.
+class KaVantHoff:
+    r"""Acid dissociation constant, van 't Hoff with constant Δ_r H (§11, §12.1); R4--R6.
 
     .. math::
 
+       \mathrm{p}K_{a,j}(T) = \mathrm{p}K_{a,j,\mathrm{ref}} - \frac{\Delta_r H_j}{R\ln 10}
+       \left(\frac{1}{T_\mathrm{ref}} - \frac{1}{T}\right), \qquad
        K_{a,j} = 10^{-\mathrm{p}K_{a,j}} \times 10^3\ \mathrm{mol\ m^{-3}}
+
+    With Δ_r H = 0, K_a,j is independent of T. The heat of reaction is
+    :class:`DhRxnVantHoff`.
     """
 
     @staticmethod
     def build_parameters(rblock: Any, config: Any) -> None:
-        """Create pKa (dimensionless) on the reaction block.
+        """Create pKa at T_ref (dimensionless) and Δ_r H (J mol^-1) on the reaction block.
 
         Parameters
         ----------
@@ -1052,8 +1090,10 @@ class KaConstant:
         config : ConfigBlock
             Reaction configuration.
         """
-        rblock.k_eq_pKa = Var(units=pyunits.dimensionless, doc="pKa")
+        rblock.k_eq_pKa = Var(units=pyunits.dimensionless, doc="pKa at T_ref")
         set_param_from_config(rblock, param="k_eq_pKa", config=config)
+        rblock.k_eq_dH = Var(units=pyunits.J / pyunits.mol, doc="Reaction enthalpy")
+        set_param_from_config(rblock, param="k_eq_dH", config=config)
 
     @staticmethod
     def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
@@ -1079,7 +1119,7 @@ class KaConstant:
 
     @staticmethod
     def return_log_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
-        """Return the constraint ln(K_a / mol m^-3) = -pKa ln 10 + ln 10^3.
+        """Return the constraint ln(K_a / mol m^-3) = -pKa(T) ln 10 + ln 10^3.
 
         Parameters
         ----------
@@ -1097,7 +1137,8 @@ class KaConstant:
         pyomo relational expression
             Constraint on ``log_k_eq``.
         """
-        return b.log_k_eq[r_idx] == -rblock.k_eq_pKa * _ln(10) + _LN_M3_PER_L
+        pK = pk_vant_hoff(rblock, T, b.params.temperature_ref)
+        return b.log_k_eq[r_idx] == -pK * _ln(10) + _LN_M3_PER_L
 
     @staticmethod
     def calculate_scaling_factors(b: Any, rblock: Any) -> int:
@@ -1105,7 +1146,7 @@ class KaConstant:
         return 1
 
 
-class KaClarkeGlew(KaConstant):
+class KaClarkeGlew(KaVantHoff):
     r"""Acid dissociation constant, Clarke and Glew with constant Δ_r C_p (§12.1); R9.
 
     .. math::
@@ -1157,6 +1198,33 @@ class KaClarkeGlew(KaConstant):
         return b.log_k_eq[r_idx] == -pK * _ln(10) + _LN_M3_PER_L
 
 
+def pk_vant_hoff(rblock: Any, T: Any, T_ref: Any) -> Any:
+    r"""Return pK(T) for a constant Δ_r H (van 't Hoff).
+
+    .. math::
+
+       \mathrm{p}K(T) = \mathrm{p}K_\mathrm{ref} - \frac{\Delta_r H}{R\ln 10}
+       \left(\frac{1}{T_\mathrm{ref}} - \frac{1}{T}\right)
+
+    Parameters
+    ----------
+    rblock : pyomo Block
+        Reaction parameter block with ``k_eq_pKa`` (dimensionless) and ``k_eq_dH``
+        (J mol^-1), as built by :meth:`KaVantHoff.build_parameters`.
+    T : pyomo Var or expression
+        Temperature, K.
+    T_ref : pyomo Param or expression
+        Reference temperature, K.
+
+    Returns
+    -------
+    pyomo expression
+        pK, dimensionless.
+    """
+    R = Constants.gas_constant
+    return rblock.k_eq_pKa - rblock.k_eq_dH * (1 / T_ref - 1 / T) / (R * _ln(10))
+
+
 def pk_clarke_glew(rblock: Any, T: Any, T_ref: Any) -> Any:
     r"""Return pK(T) in the Clarke and Glew form with constant Δ_r C_p (§12.1).
 
@@ -1188,7 +1256,7 @@ def pk_clarke_glew(rblock: Any, T: Any, T_ref: Any) -> Any:
     ) / (R * _ln(10))
 
 
-class KwBanduraLvov(KaConstant):
+class KwBanduraLvov(KaVantHoff):
     r"""Water autoionization, Bandura and Lvov (2006) Eq. 39, for R10 (§3, §12.1).
 
     K_w is on a molality basis with ρ = ρ_sol in g cm^-3 and M_w in kg mol^-1:
@@ -1260,24 +1328,108 @@ class KwBanduraLvov(KaConstant):
         pyomo relational expression
             Constraint on ``log_k_eq``.
         """
-        k = {name: getattr(rblock, f"k_eq_coeff_{name}") for name, _ in KwBanduraLvov._COEFFS}
         cw = b.params.get_component(SOLVENT)
         rho_si = _rho(b, T)
-        rho = rho_si / (1000 * pyunits.kg / pyunits.m**3)
+        pKw = pkw_bandura_lvov(rblock, T, rho_si, cw.mw)
         mw = cw.mw / (pyunits.kg / pyunits.mol)
-        Z = rho * exp(k["a0"] + k["a1"] / T + k["a2"] / T**2 * rho ** (2 / 3))
-        pKw_G = k["g0"] + k["g1"] / T + k["g2"] / T**2 + k["g3"] / T**3
-        pKw = (
-            -2
-            * k["n"]
-            * (log10(1 + Z) - Z / (Z + 1) * rho * (k["b0"] + k["b1"] / T + k["b2"] * rho))
-            + pKw_G
-            + 2 * log10(mw)
-        )
         rho_kg = rho_si / (pyunits.kg / pyunits.m**3)
         ln_K10 = -pKw * _ln(10) + 2 * log(rho_kg)
         ln_C_H2O = log(rho_kg / mw)
         return b.log_k_eq[r_idx] == ln_K10 - ln_C_H2O
+
+
+def _kw_coeffs(rblock: Any) -> dict[str, Any]:
+    """Bandura and Lvov Eq. 39 coefficients of a reaction block, by name."""
+    return {name: getattr(rblock, f"k_eq_coeff_{name}") for name, _ in KwBanduraLvov._COEFFS}
+
+
+def pkw_bandura_lvov(rblock: Any, T: Any, rho: Any, mw: Any) -> Any:
+    r"""Return pK_w (molality basis) of Bandura and Lvov (2006) Eq. 39.
+
+    See :class:`KwBanduraLvov` for the equation.
+
+    Parameters
+    ----------
+    rblock : pyomo Block
+        Reaction parameter block with the Eq. 39 coefficients.
+    T : pyomo Var or expression
+        Temperature, K.
+    rho : pyomo expression
+        Water density, kg m^-3.
+    mw : pyomo Var or expression
+        Water molar mass, kg mol^-1.
+
+    Returns
+    -------
+    pyomo expression
+        pK_w, dimensionless.
+    """
+    k = _kw_coeffs(rblock)
+    r = rho / (1000 * pyunits.kg / pyunits.m**3)
+    m = mw / (pyunits.kg / pyunits.mol)
+    Z = r * exp(k["a0"] + k["a1"] / T + k["a2"] / T**2 * r ** (2 / 3))
+    pKw_G = k["g0"] + k["g1"] / T + k["g2"] / T**2 + k["g3"] / T**3
+    return (
+        -2 * k["n"] * (log10(1 + Z) - Z / (Z + 1) * r * (k["b0"] + k["b1"] / T + k["b2"] * r))
+        + pKw_G
+        + 2 * log10(m)
+    )
+
+
+def dpkw_dT_bandura_lvov(rblock: Any, T: Any, rho: Any, drho_dT: Any) -> Any:
+    r"""Return dpK_w/dT (K^-1) of Bandura and Lvov (2006) Eq. 39, ρ = ρ_sol(T) included.
+
+    With r = ρ / (1000 kg m^-3), r' = dr/dT, E = α_0 + α_1/T + α_2 r^(2/3) / T^2,
+    Z = r e^E and B = r (β_0 + β_1/T + β_2 r):
+
+    .. math::
+
+       E' = -\frac{\alpha_1}{T^2} - \frac{2\alpha_2 r^{2/3}}{T^3}
+       + \frac{2\alpha_2 r^{-1/3} r'}{3T^2}, \qquad
+       Z' = Z\left(\frac{r'}{r} + E'\right), \qquad
+       B' = r'\left(\beta_0 + \frac{\beta_1}{T} + \beta_2 r\right)
+       + r\left(-\frac{\beta_1}{T^2} + \beta_2 r'\right)
+
+    .. math::
+
+       \frac{d\mathrm{p}K_w}{dT} = -2n\left[\frac{Z'}{(1 + Z)\ln 10}
+       - \frac{Z' B}{(1 + Z)^2} - \frac{Z B'}{1 + Z}\right]
+       - \frac{g_1}{T^2} - \frac{2 g_2}{T^3} - \frac{3 g_3}{T^4}
+
+    Parameters
+    ----------
+    rblock : pyomo Block
+        Reaction parameter block with the Eq. 39 coefficients.
+    T : pyomo Var or expression
+        Temperature, K.
+    rho : pyomo expression
+        Water density, kg m^-3.
+    drho_dT : pyomo expression
+        Temperature derivative of the water density, kg m^-3 K^-1.
+
+    Returns
+    -------
+    pyomo expression
+        dpK_w/dT, K^-1.
+    """
+    k = _kw_coeffs(rblock)
+    ref = 1000 * pyunits.kg / pyunits.m**3
+    r = rho / ref
+    rp = drho_dT / ref
+    E = k["a0"] + k["a1"] / T + k["a2"] / T**2 * r ** (2 / 3)
+    Ep = (
+        -k["a1"] / T**2
+        - 2 * k["a2"] / T**3 * r ** (2 / 3)
+        + 2 / 3 * k["a2"] / T**2 * r ** (-1 / 3) * rp
+    )
+    Z = r * exp(E)
+    Zp = Z * (rp / r + Ep)
+    Bc = k["b0"] + k["b1"] / T + k["b2"] * r
+    B = r * Bc
+    Bp = rp * Bc + r * (-k["b1"] / T**2 + k["b2"] * rp)
+    Fp = Zp / ((1 + Z) * _ln(10)) - Zp * B / (1 + Z) ** 2 - Z * Bp / (1 + Z)
+    dG = -k["g1"] / T**2 - 2 * k["g2"] / T**3 - 3 * k["g3"] / T**4
+    return -2 * k["n"] * Fp + dG
 
 
 class KComproportionationEquil:
@@ -1355,14 +1507,16 @@ class KComproportionationEquil:
         return 1
 
 
-class KBindingConstant:
-    r"""Temperature-independent binding constant (§11.1, §12.1); R13 and R14 as inherent.
+class KBindingVantHoff:
+    r"""Binding constant, van 't Hoff with constant Δ_r H (§11.1, §12.1); R13, R14 as inherent.
 
     .. math::
 
-       K_j = \mathrm{constant}
+       K_j(T) = K_{j,\mathrm{ref}}\exp\left[-\frac{\Delta_r H_j}{R}
+       \left(\frac{1}{T} - \frac{1}{T_\mathrm{ref}}\right)\right]
 
     K_j has units (mol m^-3)^Δν_j, with Δν_j the sum of the stoichiometric coefficients.
+    With Δ_r H = 0, K_j is independent of T. The heat of reaction is :class:`DhRxnVantHoff`.
     """
 
     @staticmethod
@@ -1372,7 +1526,7 @@ class KBindingConstant:
 
     @staticmethod
     def build_parameters(rblock: Any, config: Any) -> None:
-        """Create K_j ((mol m^-3)^Δν) on the reaction block.
+        """Create K_j,ref ((mol m^-3)^Δν) and Δ_r H (J mol^-1) on the reaction block.
 
         Parameters
         ----------
@@ -1383,8 +1537,10 @@ class KBindingConstant:
         """
         dnu = int(sum(config.stoichiometry.values()))
         u = (pyunits.mol / pyunits.m**3) ** dnu
-        rblock.k_eq_ref = Var(units=u, doc="Equilibrium constant")
+        rblock.k_eq_ref = Var(units=u, doc="Equilibrium constant at T_ref")
         set_param_from_config(rblock, param="k_eq_ref", config=config)
+        rblock.k_eq_dH = Var(units=pyunits.J / pyunits.mol, doc="Reaction enthalpy")
+        set_param_from_config(rblock, param="k_eq_dH", config=config)
 
     @staticmethod
     def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
@@ -1406,12 +1562,12 @@ class KBindingConstant:
         pyomo expression
             Equilibrium constant, (mol m^-3)^Δν.
         """
-        dnu = KBindingConstant._delta_nu(b, r_idx)
+        dnu = KBindingVantHoff._delta_nu(b, r_idx)
         return exp(b.log_k_eq[r_idx]) * (pyunits.mol / pyunits.m**3) ** dnu
 
     @staticmethod
     def return_log_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
-        """Return the constraint ln(K_j / (mol m^-3)^Δν) = ln(K_j,ref / (mol m^-3)^Δν).
+        """Return the constraint ln(K_j / (mol m^-3)^Δν) = ln K_j(T), van 't Hoff.
 
         Parameters
         ----------
@@ -1429,13 +1585,44 @@ class KBindingConstant:
         pyomo relational expression
             Constraint on ``log_k_eq``.
         """
-        dnu = KBindingConstant._delta_nu(b, r_idx)
-        return b.log_k_eq[r_idx] == log(rblock.k_eq_ref / (pyunits.mol / pyunits.m**3) ** dnu)
+        dnu = KBindingVantHoff._delta_nu(b, r_idx)
+        return b.log_k_eq[r_idx] == ln_k_vant_hoff(
+            rblock, T, b.params.temperature_ref, (pyunits.mol / pyunits.m**3) ** dnu
+        )
 
     @staticmethod
     def calculate_scaling_factors(b: Any, rblock: Any) -> int:
         """Return the default scaling factor of ``log_k_eq``, 1."""
         return 1
+
+
+def ln_k_vant_hoff(rblock: Any, T: Any, T_ref: Any, units: Any) -> Any:
+    r"""Return ln(K(T) / units) for a constant Δ_r H (van 't Hoff).
+
+    .. math::
+
+       \ln K(T) = \ln K_\mathrm{ref} - \frac{\Delta_r H}{R}
+       \left(\frac{1}{T} - \frac{1}{T_\mathrm{ref}}\right)
+
+    Parameters
+    ----------
+    rblock : pyomo Block
+        Reaction parameter block with ``k_eq_ref`` (in ``units``) and ``k_eq_dH``
+        (J mol^-1).
+    T : pyomo Var or expression
+        Temperature, K.
+    T_ref : pyomo Param or expression
+        Reference temperature, K.
+    units : pyomo units
+        Units of K, (mol m^-3)^Δν.
+
+    Returns
+    -------
+    pyomo expression
+        ln K, dimensionless.
+    """
+    R = Constants.gas_constant
+    return log(rblock.k_eq_ref / units) - rblock.k_eq_dH / R * (1 / T - 1 / T_ref)
 
 
 class LogPowerLawActivityEquil:
@@ -1487,26 +1674,194 @@ class LogPowerLawActivityEquil:
 
 
 # -----------------------------------------------------------------------------
+# Heats of reaction (molality basis, consistent with K(T))
+_DH_SCALE = 1e-4
+"""float: default scaling factor of a heat of reaction, mol J^-1."""
+
+
+def _temperature_ref(b: Any) -> Any:
+    """T_ref of the liquid package from a state block or a reaction block."""
+    return getattr(b, "state_ref", b).params.temperature_ref
+
+
+class DhRxnVantHoff:
+    r"""Heat of reaction of a van 't Hoff equilibrium constant; ``heat_of_reaction``.
+
+    Δ_r H is the ``k_eq_dH`` of the equilibrium constant (:class:`KaVantHoff`,
+    :class:`KBindingVantHoff`), so that
+
+    .. math::
+
+       \Delta_r H = -R\,\frac{d\ln K}{d(1/T)} = \mathrm{constant}
+    """
+
+    @staticmethod
+    def build_parameters(rblock: Any, config: Any) -> None:
+        """Create nothing; Δ_r H is built by the equilibrium-constant class.
+
+        Parameters
+        ----------
+        rblock : pyomo Block
+            Reaction parameter block.
+        config : ConfigBlock
+            Reaction configuration.
+        """
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return Δ_r H (J mol^-1).
+
+        Parameters
+        ----------
+        b : StateBlockData or ReactionBlockData
+            State block (inherent reaction) or reaction block (rate reaction).
+        rblock : pyomo Block
+            Reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo Var
+            Heat of reaction, J mol^-1.
+        """
+        return rblock.k_eq_dH
+
+    @staticmethod
+    def calculate_scaling_factors(b: Any, rblock: Any) -> float:
+        """Return the default scaling factor of ``dh_rxn``, mol J^-1."""
+        return _DH_SCALE
+
+
+class DhRxnClarkeGlew(DhRxnVantHoff):
+    r"""Heat of reaction of a Clarke and Glew pK (constant Δ_r C_p); R7 and R9.
+
+    Consistent with :func:`pk_clarke_glew`:
+
+    .. math::
+
+       \Delta_r H(T) = -R\,\frac{d\ln K}{d(1/T)}
+       = \Delta_r H^\circ + \Delta_r C_p^\circ\,(T - T_\mathrm{ref})
+    """
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return Δ_r H(T) (J mol^-1).
+
+        Parameters
+        ----------
+        b : StateBlockData or ReactionBlockData
+            State block (inherent reaction) or reaction block (rate reaction).
+        rblock : pyomo Block
+            Reaction parameter block with ``k_eq_dH`` and ``k_eq_dCp``.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Heat of reaction, J mol^-1.
+        """
+        return rblock.k_eq_dH + rblock.k_eq_dCp * (T - _temperature_ref(b))
+
+
+class DhRxnBanduraLvov(DhRxnVantHoff):
+    r"""Heat of reaction of water autoionization from Bandura and Lvov (2006) Eq. 39; R10.
+
+    On the molality basis (K_w), without the concentration-scale factors ρ_sol^2 and C_H2O
+    of the R10 quotient constant; ρ_sol(T) inside Eq. 39 is included:
+
+    .. math::
+
+       \Delta_r H = RT^2\frac{d\ln K_w}{dT} = -RT^2\ln 10\,\frac{d\mathrm{p}K_w}{dT}
+
+    with dpK_w/dT from :func:`dpkw_dT_bandura_lvov`.
+    """
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return Δ_r H(T) (J mol^-1).
+
+        Parameters
+        ----------
+        b : StateBlockData
+            Liquid state block.
+        rblock : pyomo Block
+            Reaction parameter block with the Eq. 39 coefficients.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Heat of reaction, J mol^-1.
+        """
+        cw = b.params.get_component(SOLVENT)
+        dpkw = dpkw_dT_bandura_lvov(rblock, T, dens_mass_water(cw, T), dens_mass_water_dT(cw, T))
+        return -Constants.gas_constant * T**2 * _ln(10) * dpkw
+
+
+class DhRxnComproportionation(DhRxnVantHoff):
+    r"""Heat of reaction of comproportionation with T-independent E_1 and E_2; R1 as inherent.
+
+    Consistent with :class:`KComproportionationEquil`, ln K_1 = F(E_1 - E_2)/(RT):
+
+    .. math::
+
+       \Delta_r H_1 = -R\,\frac{d\ln K_1}{d(1/T)} = -F(E_1 - E_2)
+    """
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return Δ_r H_1 (J mol^-1).
+
+        Parameters
+        ----------
+        b : StateBlockData or ReactionBlockData
+            State block (inherent reaction) or reaction block (rate reaction).
+        rblock : pyomo Block
+            Reaction parameter block with ``k_eq_E1`` and ``k_eq_E2``.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Heat of reaction, J mol^-1.
+        """
+        return -Constants.faraday_constant * (rblock.k_eq_E1 - rblock.k_eq_E2)
+
+
+# -----------------------------------------------------------------------------
 INHERENT = {
-    "R4": ({"QH": -1, "Q_-": 1, "H_+": 1}, KaConstant),
-    "R5": ({"QH2": -1, "QH_-": 1, "H_+": 1}, KaConstant),
-    "R6": ({"QH_-": -1, "Q_2-": 1, "H_+": 1}, KaConstant),
-    "R9": ({"HCO3_-": -1, "CO3_2-": 1, "H_+": 1}, KaClarkeGlew),
-    "R10": ({"H2O": -1, "H_+": 1, "OH_-": 1}, KwBanduraLvov),
+    "R4": ({"QH": -1, "Q_-": 1, "H_+": 1}, KaVantHoff, DhRxnVantHoff),
+    "R5": ({"QH2": -1, "QH_-": 1, "H_+": 1}, KaVantHoff, DhRxnVantHoff),
+    "R6": ({"QH_-": -1, "Q_2-": 1, "H_+": 1}, KaVantHoff, DhRxnVantHoff),
+    "R9": ({"HCO3_-": -1, "CO3_2-": 1, "H_+": 1}, KaClarkeGlew, DhRxnClarkeGlew),
+    "R10": ({"H2O": -1, "H_+": 1, "OH_-": 1}, KwBanduraLvov, DhRxnBanduraLvov),
 }
-"""dict: inherent reaction name to (stoichiometry, equilibrium-constant class) (§2)."""
+"""dict: inherent reaction name to (stoichiometry, equilibrium-constant class, heat-of-reaction
+class) (§2)."""
 
 FAST_REACTIONS = {
-    "R1": ({"Q": -1, "Q_2-": -1, "Q_-": 2}, KComproportionationEquil),
-    "R13": ({"Q_-": -1, "CO2": -1, "Q(CO2)_-": 1}, KBindingConstant),
-    "R14": ({"Q(CO2)_-": -1, "CO2": -1, "Q(CO2)2_-": 1}, KBindingConstant),
+    "R1": ({"Q": -1, "Q_2-": -1, "Q_-": 2}, KComproportionationEquil, DhRxnComproportionation),
+    "R13": ({"Q_-": -1, "CO2": -1, "Q(CO2)_-": 1}, KBindingVantHoff, DhRxnVantHoff),
+    "R14": ({"Q(CO2)_-": -1, "CO2": -1, "Q(CO2)2_-": 1}, KBindingVantHoff, DhRxnVantHoff),
 }
 """dict: kinetic reactions (§2) that may be treated as inherent equilibria instead, name to
-(stoichiometry, equilibrium-constant class); see the ``equilibrium`` argument of
-:func:`liquid_config`."""
+(stoichiometry, equilibrium-constant class, heat-of-reaction class); see the ``equilibrium``
+argument of :func:`liquid_config`."""
 
 DEFAULT_REACTION_PARAMETERS = Path(__file__).parent / "data" / "liquid_reaction_parameters.csv"
-"""Path: reaction parameter CSV with E1, E2, K13 and K14."""
+"""Path: reaction parameter CSV with E1, E2, K13, K14, dH13 and dH14."""
 
 
 def charges(par: dict[str, tuple[float, Any]]) -> dict[str, int]:
@@ -1590,7 +1945,7 @@ def liquid_config(
         tuple to :func:`~echem_cc.properties.liquid_reactions.liquid_reaction_config`, which
         then leaves them out of the rate reactions.
     reaction_path : str or os.PathLike, optional
-        Reaction parameter CSV with E1, E2, K13 and K14; defaults to
+        Reaction parameter CSV with E1, E2, K13, K14, dH13 and dH14; defaults to
         :data:`DEFAULT_REACTION_PARAMETERS`.
 
     Returns
@@ -1656,9 +2011,9 @@ def liquid_config(
         components[j] = comp
 
     reaction_data = {
-        "R4": {"k_eq_pKa": par["pKa4"]},
-        "R5": {"k_eq_pKa": par["pKa5"]},
-        "R6": {"k_eq_pKa": par["pKa6"]},
+        "R4": {"k_eq_pKa": par["pKa4"], "k_eq_dH": par["dH_pKa4"]},
+        "R5": {"k_eq_pKa": par["pKa5"], "k_eq_dH": par["dH_pKa5"]},
+        "R6": {"k_eq_pKa": par["pKa6"], "k_eq_dH": par["dH_pKa6"]},
         "R9": {
             "k_eq_pK_ref": par["pK_pKa9"],
             "k_eq_dH": par["dH_pKa9"],
@@ -1672,18 +2027,19 @@ def liquid_config(
         )
         reaction_data.update(
             R1={"k_eq_E1": rpar["E1"], "k_eq_E2": rpar["E2"]},
-            R13={"k_eq_ref": rpar["K13"]},
-            R14={"k_eq_ref": rpar["K14"]},
+            R13={"k_eq_ref": rpar["K13"], "k_eq_dH": rpar["dH13"]},
+            R14={"k_eq_ref": rpar["K14"], "k_eq_dH": rpar["dH14"]},
         )
     inherent = {
         r: {
             "stoichiometry": {("Liq", j): nu for j, nu in stoich.items()},
             "equilibrium_constant": k_eq,
+            "heat_of_reaction": dh,
             "equilibrium_form": LogPowerLawActivityEquil if sit_on else log_power_law_equil,
             "concentration_form": ConcentrationForm.molarity,
             "parameter_data": reaction_data[r],
         }
-        for r, (stoich, k_eq) in {
+        for r, (stoich, k_eq, dh) in {
             **INHERENT,
             **{r: FAST_REACTIONS[r] for r in equilibrium},
         }.items()

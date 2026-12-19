@@ -24,6 +24,13 @@ k'_{j,f} = k_{j,f}. With SIT = 1, the rates are on activities a_i = γ_i c_i, wi
 transition-state activity coefficient γ_TS,j (§3.1.1); see :class:`ReversibleMassAction`.
 The switch is that of the liquid package; the reaction package has none of its own.
 
+Heats of reaction
+-----------------
+Each reaction has ``dh_rxn`` consistent with its K_j(T), on the molality basis
+(Δ_r H = -R d ln K°/d(1/T), without the concentration-scale factor C_H2O):
+Clarke and Glew for R7, Δ_r H_8 = Δ_r H_7 - Δ_r H_10, Δ_r H_1 = -F(E_1 - E_2) plus the
+acid terms for R2 and R3, and van 't Hoff (Δ_r H in the CSV) for R11--R14.
+
 Thermodynamic closures
 ----------------------
 Ka5, Ka6 and the quotient constant of R10, K10 / C_H2O, are the ``log_k_eq`` of the liquid
@@ -58,7 +65,10 @@ from echem_cc.properties.liquid import (
     FAST_REACTIONS,
     SOLVENT,
     DensMolWater,
+    DhRxnClarkeGlew,
+    DhRxnVantHoff,
     KaClarkeGlew,
+    ln_k_vant_hoff,
     pk_clarke_glew,
     sit_enabled,
 )
@@ -461,17 +471,21 @@ class ReversibleMassAction:
         return effective_rate_constant(b, r_idx) * (fwd - bwd * exp(s_p - s_r) / K0)
 
 
-class KConstant(ReversibleMassAction):
-    r"""Temperature-independent equilibrium constant (§11.1, §12.1); R11--R14.
+class KVantHoff(ReversibleMassAction):
+    r"""Equilibrium constant, van 't Hoff with constant Δ_r H (§11.1, §12.1); R11--R14.
 
     .. math::
 
-       K_j = \mathrm{constant}
+       K_j(T) = K_{j,\mathrm{ref}}\exp\left[-\frac{\Delta_r H_j}{R}
+       \left(\frac{1}{T} - \frac{1}{T_\mathrm{ref}}\right)\right]
+
+    With Δ_r H = 0, K_j is independent of T. The heat of reaction is
+    :class:`~echem_cc.properties.liquid.DhRxnVantHoff`.
     """
 
     @staticmethod
     def build_parameters(rblock: Any, config: Any) -> None:
-        """Create K_j,0 ((mol m^-3)^Δν) and k_D (:class:`ReversibleMassAction`) on the reaction block.
+        """Create K_j,ref ((mol m^-3)^Δν), Δ_r H (J mol^-1) and k_D on the reaction block.
 
         Parameters
         ----------
@@ -483,12 +497,14 @@ class KConstant(ReversibleMassAction):
         ReversibleMassAction.build_parameters(rblock, config)
         u = _units(rblock)
         dnu = sum(config.stoichiometry.values())
-        rblock.k_eq_ref = Var(units=u.DENSITY_MOLE**dnu, doc="Equilibrium constant")
+        rblock.k_eq_ref = Var(units=u.DENSITY_MOLE**dnu, doc="Equilibrium constant at T_ref")
         set_param_from_config(rblock, param="k_eq_ref", config=config)
+        rblock.k_eq_dH = Var(units=u.ENERGY_MOLE, doc="Reaction enthalpy")
+        set_param_from_config(rblock, param="k_eq_dH", config=config)
 
     @staticmethod
     def log_k_eq(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
-        """Return ln(K_j / (mol m^-3)^Δν).
+        """Return ln(K_j(T) / (mol m^-3)^Δν).
 
         Parameters
         ----------
@@ -507,7 +523,8 @@ class KConstant(ReversibleMassAction):
             Dimensionless log equilibrium constant.
         """
         u = _units(rblock)
-        return log(rblock.k_eq_ref / u.DENSITY_MOLE ** _delta_nu(b, r_idx))
+        Tr = b.state_ref.params.temperature_ref
+        return ln_k_vant_hoff(rblock, T, Tr, u.DENSITY_MOLE ** _delta_nu(b, r_idx))
 
 
 class KComproportionation(ReversibleMassAction):
@@ -664,6 +681,87 @@ class KHydroxide(ReversibleMassAction):
 
 
 # -----------------------------------------------------------------------------
+# Heats of reaction (molality basis, consistent with K_j(T))
+class DhRxnComproportionationRate(DhRxnVantHoff):
+    r"""Heat of reaction of R1--R3, consistent with :class:`KComproportionation`.
+
+    .. math::
+
+       \Delta_r H_1 = -F(E_1 - E_2), \qquad \Delta_r H_2 = \Delta_r H_1 + \Delta_r H_6,
+       \qquad \Delta_r H_3 = \Delta_r H_1 + \Delta_r H_5 + \Delta_r H_6
+
+    If R1 is an inherent reaction of the liquid package, Δ_r H_1 is its ``dh_rxn``; the
+    acid terms are the ``dh_rxn`` of the inherent reactions in ``k_eq_acids``.
+    """
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return Δ_r H_j (J mol^-1).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Heat of reaction, J mol^-1.
+        """
+        data = b.params.config.rate_reactions[r_idx].parameter_data
+        name = data.get("k_eq_redox", r_idx)
+        if name in b.params.rate_reaction_idx:
+            redox = getattr(b.params, "reaction_" + name)
+            dh1 = -Constants.faraday_constant * (redox.k_eq_E1 - redox.k_eq_E2)
+        else:
+            dh1 = b.state_ref.dh_rxn[name]
+        return dh1 + sum(b.state_ref.dh_rxn[a] for a in data.get("k_eq_acids", ()))
+
+
+class DhRxnHydroxide(DhRxnVantHoff):
+    r"""Heat of reaction of R8 = R7 - R10, consistent with :class:`KHydroxide`.
+
+    .. math::
+
+       \Delta_r H_8 = \Delta_r H_7 - \Delta_r H_{10}
+
+    Δ_r H_7 is :class:`~echem_cc.properties.liquid.DhRxnClarkeGlew` of the reaction named
+    ``k_eq_hydration`` (R7) and Δ_r H_10 the ``dh_rxn`` of the liquid inherent reaction R10.
+    """
+
+    @staticmethod
+    def return_expression(b: Any, rblock: Any, r_idx: str, T: Any) -> Any:
+        """Return Δ_r H_8 (J mol^-1).
+
+        Parameters
+        ----------
+        b : ReactionBlockData
+            Reaction block.
+        rblock : pyomo Block
+            Rate reaction parameter block.
+        r_idx : str
+            Reaction name.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Heat of reaction, J mol^-1.
+        """
+        r7 = b.params.config.rate_reactions[r_idx].parameter_data["k_eq_hydration"]
+        r7block = getattr(b.params, "reaction_" + r7)
+        dh7 = DhRxnClarkeGlew.return_expression(b, r7block, r7, T)
+        return dh7 - b.state_ref.dh_rxn["R10"]
+
+
+# -----------------------------------------------------------------------------
 RATE_REACTIONS = {
     "R1": FAST_REACTIONS["R1"][0],
     "R2": {"Q": -1, "QH_-": -1, "Q_-": 2, "H_+": 1},
@@ -713,16 +811,28 @@ def liquid_reaction_config(
         raise ValueError(f"not in FAST_REACTIONS: {sorted(unknown)}")
     par = read_parameters(DEFAULT_PARAMETERS if path is None else path)
     methods = {
-        "R1": (RateConstant, KComproportionation, {"k_eq_E1": par["E1"], "k_eq_E2": par["E2"]}),
-        "R2": (RateConstant, KComproportionation, {"k_eq_redox": "R1", "k_eq_acids": ("R6",)}),
+        "R1": (
+            RateConstant,
+            KComproportionation,
+            DhRxnComproportionationRate,
+            {"k_eq_E1": par["E1"], "k_eq_E2": par["E2"]},
+        ),
+        "R2": (
+            RateConstant,
+            KComproportionation,
+            DhRxnComproportionationRate,
+            {"k_eq_redox": "R1", "k_eq_acids": ("R6",)},
+        ),
         "R3": (
             RateConstant,
             KComproportionation,
+            DhRxnComproportionationRate,
             {"k_eq_redox": "R1", "k_eq_acids": ("R5", "R6")},
         ),
         "R7": (
             ArrheniusRefWater,
             KHydration,
+            DhRxnClarkeGlew,
             {
                 "k_ref": par["kref_k7f_app"],
                 "energy_activation": par["Ea_k7f_app"],
@@ -734,6 +844,7 @@ def liquid_reaction_config(
         "R8": (
             ArrheniusRef,
             KHydroxide,
+            DhRxnHydroxide,
             {
                 "k_ref": par["kref_k8f"],
                 "energy_activation": par["Ea_k8f"],
@@ -742,21 +853,23 @@ def liquid_reaction_config(
         ),
     }
     for r in ("R1", "R2", "R3"):
-        methods[r][2]["k_f"] = par[f"k{r[1:]}f"]
+        methods[r][3]["k_f"] = par[f"k{r[1:]}f"]
     for r in ("R11", "R12", "R13", "R14"):
         n = r[1:]
-        methods[r] = (RateConstant, KConstant, {"k_f": par[f"k{n}f"], "k_eq_ref": par[f"K{n}"]})
+        data = {"k_f": par[f"k{n}f"], "k_eq_ref": par[f"K{n}"], "k_eq_dH": par[f"dH{n}"]}
+        methods[r] = (RateConstant, KVantHoff, DhRxnVantHoff, data)
 
     for r in methods:
-        methods[r][2]["k_D"] = par["k_D"]
+        methods[r][3]["k_D"] = par["k_D"]
 
     rate_reactions = {
         r: {
             "stoichiometry": {("Liq", j): nu for j, nu in RATE_REACTIONS[r].items()},
             "rate_constant": methods[r][0],
             "rate_form": methods[r][1],
+            "heat_of_reaction": methods[r][2],
             "concentration_form": ConcentrationForm.molarity,
-            "parameter_data": methods[r][2],
+            "parameter_data": methods[r][3],
         }
         for r in RATE_REACTIONS
         if r not in equilibrium

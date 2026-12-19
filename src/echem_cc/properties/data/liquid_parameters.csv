@@ -44,6 +44,9 @@ D25_QC2r,5.70E-10,m2 s-1,Q(CO2)2 radical bis-adduct diffusivity at 25 C
 pKa4,5.0,-,pKa of QH radical to Q radical anion (R4)
 pKa5,7.24,-,pKa of QH2 to QH- (R5)
 pKa6,10.54,-,pKa of QH- to Q dianion (R6)
+dH_pKa4,0,J mol-1,R4 reaction enthalpy (van't Hoff for pKa4; 0 = temperature-independent)
+dH_pKa5,0,J mol-1,R5 reaction enthalpy (van't Hoff for pKa5; 0 = temperature-independent)
+dH_pKa6,0,J mol-1,R6 reaction enthalpy (van't Hoff for pKa6; 0 = temperature-independent)
 pK_pKa9,10.329,-,pKa9 at T_ref (CRC 7-29)
 dH_pKa9,14700,J mol-1,pKa9 reaction enthalpy at T_ref
 dCp_pKa9,-249,J mol-1 K-1,pKa9 reaction heat capacity
