@@ -28,11 +28,13 @@ couple for oxidation; their concentrations (to about 1e-13 mol m^-3) are below t
 tolerance in relative terms."""
 
 
-def _model(T: float = 298.15) -> ConcreteModel:
+def _model(T: float = 298.15, equilibrium: tuple[str, ...] = ()) -> ConcreteModel:
     m = ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
-    m.fs.liq = GenericParameterBlock(**liquid_config())
-    m.fs.rxn = GenericReactionParameterBlock(property_package=m.fs.liq, **liquid_reaction_config())
+    m.fs.liq = GenericParameterBlock(**liquid_config(equilibrium=equilibrium))
+    m.fs.rxn = GenericReactionParameterBlock(
+        property_package=m.fs.liq, **liquid_reaction_config(equilibrium=equilibrium)
+    )
     m.fs.sb = m.fs.liq.build_state_block([0], defined_state=True)
     m.fs.rb = m.fs.rxn.build_reaction_block([0], state_block=m.fs.sb, has_equilibrium=False)
     s = m.fs.sb[0]
@@ -72,6 +74,26 @@ def test_dof_and_units(model):
     assert degrees_of_freedom(model) == 0
     assert_units_consistent(model)
     assert set(model.fs.rb[0].reaction_rate) == set(RATE_REACTIONS)
+
+
+@pytest.mark.parametrize("T", TEMPS)
+def test_r1_equilibrium_option(T):
+    # Reference §11.2: with R1 inherent, ln K1 = F(E1 - E2)/RT is the liquid log_k_eq["R1"],
+    # and R2, R3 take it from there: K2 = K1 Ka6, K3 = K1 Ka5 Ka6
+    m = _model(T, equilibrium=("R1",))
+    assert degrees_of_freedom(m) == 0
+    assert_units_consistent(m)
+    assert "R1" in m.fs.liq.inherent_reaction_idx
+    assert "R1" not in m.fs.rxn.rate_reaction_idx
+    assert set(m.fs.rb[0].reaction_rate) == set(RATE_REACTIONS) - {"R1"}
+    _solve(m)
+    s = m.fs.sb[0]
+    ln_k = {r: value(s.log_k_eq[r]) for r in ("R1", "R5", "R6")}
+    assert ln_k["R1"] == pytest.approx(F * 0.05 / (R * T), rel=1e-10)
+    assert math.log(_k_eq(m, "R2")) == pytest.approx(ln_k["R1"] + ln_k["R6"], rel=1e-10)
+    assert math.log(_k_eq(m, "R3")) == pytest.approx(
+        ln_k["R1"] + ln_k["R5"] + ln_k["R6"], rel=1e-10
+    )
 
 
 @pytest.mark.parametrize("T", TEMPS)

@@ -53,7 +53,7 @@ from idaes.core.util.config import (
 )
 from idaes.core.util.constants import Constants
 from idaes.core.util.exceptions import ConfigurationError, InitializationError
-from idaes.core.util.model_serializer import from_json, to_json
+from idaes.core.util.model_serializer import StoreSpec, from_json, to_json
 from idaes.core.util.scaling import constraint_scaling_transform
 from pyomo.common.config import ConfigBlock, ConfigValue, In
 from pyomo.environ import (
@@ -65,6 +65,7 @@ from pyomo.environ import (
     value,
 )
 from pyomo.environ import units as pyunits
+from pyomo.opt import SolverResults
 from pyomo.util.calc_var_value import calculate_variable_from_constraint
 
 from echem_cc.mass_transfer import packing
@@ -84,6 +85,11 @@ TRANSFER_COMPONENTS = ("CO2", "O2", "H2O")
 IPOPT_OPTIONS = {"bound_push": 1e-12, "mu_init": 1e-9, "max_iter": 1000}
 """dict: IPOPT options used on every initialization solve; the trace species sit at their
 zero bounds and the default bound_push moves them off their warm-start values."""
+
+WARM_IPOPT_OPTIONS = {**IPOPT_OPTIONS, "mu_init": 1e-3}
+"""dict: IPOPT options of :meth:`PackedAbsorberData.solve_warm`. From a solved state, mu_init
+1e-4 to 1e-2 converges feed changes of L x 0.5 to 2 and y_CO2 x 0.2 to 5 in 2-7 iterations;
+mu_init 1e-9 takes 34-65."""
 
 INACTIVE_REACTIONS = ("R2", "R3", "R13", "R14")
 """tuple of str: default rate reactions without extent in the column. R2 and R3 follow from
@@ -613,14 +619,27 @@ class PackedAbsorberData(UnitModelBlockData):
             )
         )
 
-    def scale_log_concentrations(self) -> None:
+    def scale_log_concentrations(self, floor: float = FLOW_FLOOR) -> None:
         """Apply :func:`~echem_cc.properties.liquid.scale_log_concentrations` at every liquid node.
 
-        Call before each solve, after the state has changed.
+        The concentrations in the scaling are limited below by floor times the total
+        concentration of the liquid inlet (sum of flow_mol_comp over flow_vol), the
+        concentration equivalent of the flow floor of :meth:`scale_constraints`: species
+        below the resolution of the material balances are not resolved relative to their
+        own magnitude. Call before each solve, after the state has changed.
+
+        Parameters
+        ----------
+        floor : float, optional
+            Lower limit of the concentrations relative to the total inlet concentration,
+            dimensionless; default :data:`FLOW_FLOOR`.
         """
+        t0 = self.flowsheet().time.first()
+        lin = self.liquid_phase.properties[t0, self.liquid_phase.length_domain.last()]
+        c_tot = sum(value(v) for v in lin.flow_mol_comp.values()) / value(lin.flow_vol)
         for sb in self.liquid_phase.properties.values():
             if sb.is_property_constructed("log_conc_mol_phase_comp_true"):
-                scale_log_concentrations(sb)
+                scale_log_concentrations(sb, floor=floor * c_tot)
 
     def scale_constraints(self, floor: float = FLOW_FLOOR) -> None:
         """Scale the balance, transfer and coefficient constraints at the current values.
@@ -687,6 +706,76 @@ class PackedAbsorberData(UnitModelBlockData):
         for eqn, var in coeffs:
             for k, con in eqn.items():
                 _sc(con, value(var[k]), 1e-30)
+
+    def save_state(self, path: str | PathLike) -> None:
+        """Save the values, fixed flags and active flags of the unit with ``to_json``.
+
+        Parameters
+        ----------
+        path : str or os.PathLike
+            Output file; gzipped if it ends in ``.gz``.
+        """
+        to_json(self, fname=str(path), gz=str(path).endswith(".gz"), human_read=False)
+
+    def solve_warm(
+        self,
+        state: str | PathLike | dict | None = None,
+        outlvl: int = idaeslog.NOTSET,
+        solver: str | None = None,
+        optarg: dict | None = None,
+    ) -> SolverResults:
+        """Solve the unit once from the current values or from a saved state.
+
+        For a feed close to a solved state, e.g. after changing the fixed inlets of an
+        initialized unit. The saved values are loaded into the unfixed Vars only, so the
+        inlets and other values fixed on the unit are kept. With ``holdup`` = 1, f_L is
+        re-fixed at the Billet-Schultes value of the current liquid inlet (§4). The log
+        concentrations and constraints are rescaled at the current values and IPOPT is run
+        with :data:`WARM_IPOPT_OPTIONS`.
+
+        Parameters
+        ----------
+        state : str, os.PathLike or dict, optional
+            State saved by :meth:`save_state` (a file, gzipped if it ends in ``.gz``) or a
+            dict from ``to_json(..., return_dict=True)`` of a unit with the same structure;
+            default: start from the current values.
+        outlvl : int, optional
+            IDAES output level.
+        solver : str, optional
+            Solver name; default IPOPT.
+        optarg : dict, optional
+            Solver options, added to :data:`WARM_IPOPT_OPTIONS`.
+
+        Returns
+        -------
+        pyomo.opt.SolverResults
+            Results of the solve.
+
+        Raises
+        ------
+        RuntimeError
+            If the solve does not terminate optimally.
+        """
+        if state is not None:
+            wts = StoreSpec.value(only_not_fixed=True)
+            if isinstance(state, dict):
+                from_json(self, sd=state, wts=wts)
+            else:
+                from_json(self, fname=str(state), gz=str(state).endswith(".gz"), wts=wts)
+        calculate_variable_from_constraint(self.area_column, self.area_column_eqn)
+        if self.holdup_mode == 1:
+            self.holdup_liq.fix(self.holdup_from_inlet())
+        self.scale_log_concentrations()
+        self.scale_constraints()
+        solve_log = idaeslog.getSolveLogger(self.name, outlvl, tag="unit")
+        opt = get_solver(solver, {**WARM_IPOPT_OPTIONS, **(optarg or {})})
+        with idaeslog.solver_log(solve_log, idaeslog.DEBUG) as slc:
+            res = opt.solve(self, tee=slc.tee)
+        if not check_optimal_termination(res):
+            raise RuntimeError(
+                f"{self.name}: warm solve did not converge ({res.solver.termination_condition})"
+            )
+        return res
 
     def _solve(self, opt: Any, solve_log: Any, scale: bool = True) -> bool:
         """Scale the constraints and solve the unit; return True if optimal."""
