@@ -35,6 +35,9 @@ Properties
 - Henry's constants of CO2 (van't Hoff) and O2 (CRC 5-134), as p = H M_w c / ρ_sol (§4, §4.2).
 - Liquid viscosity (Vogel), surface tension (quadratic) and Stokes--Einstein diffusivities
   (§12.1).
+- Heat capacity and enthalpy of a water-like solution: every component takes the specific
+  heat capacity of water (CRC 6-1 fit), c_p,j = M_j c_p,w(T), with no heats of formation and
+  h_j = 0 at T_ref; chemistry heat enters through the heats of reaction.
 
 Activity (§3.1)
 ---------------
@@ -199,6 +202,165 @@ def dens_mass_water(cobj: ComponentData, T: Any) -> Any:
 def _rho(b: Any, T: Any) -> Any:
     """Water density ρ_sol(T) (kg m^-3) from the state block's parameters."""
     return dens_mass_water(b.params.get_component(SOLVENT), T)
+
+
+# -----------------------------------------------------------------------------
+# Heat capacity and enthalpy: water-like solution
+_N_CP = 5
+
+
+def cp_mass_water(cobj: ComponentData, T: Any) -> Any:
+    r"""Return the specific heat capacity of liquid water c_p,w (J kg^-1 K^-1).
+
+    Quartic in t = T - 273.15 K, fitted to CRC Table 6-1 (IAPWS-95, 1 bar, 0--99.6 °C):
+
+    .. math::
+
+       c_{p,w} = \sum_{n=0}^{4} c_n t^n
+
+    Parameters
+    ----------
+    cobj : idaes.core.base.components.ComponentData
+        Water component with ``cp_mass_coeff_c0``--``c4`` (J kg^-1 K^-(n+1)).
+    T : pyomo Var or expression
+        Temperature, K.
+
+    Returns
+    -------
+    pyomo expression
+        Specific heat capacity, J kg^-1 K^-1.
+    """
+    t = T - 273.15 * pyunits.K
+    return sum(getattr(cobj, f"cp_mass_coeff_c{n}") * t**n for n in range(_N_CP))
+
+
+def enth_mass_water(cobj: ComponentData, T: Any, T_ref: Any) -> Any:
+    r"""Return the specific enthalpy of liquid water h_w (J kg^-1), zero at T_ref.
+
+    Integral of :func:`cp_mass_water`, with t = T - 273.15 K and t_r = T_ref - 273.15 K:
+
+    .. math::
+
+       h_w = \int_{T_\mathrm{ref}}^{T} c_{p,w}\,dT
+       = \sum_{n=0}^{4} \frac{c_n}{n+1}\left(t^{n+1} - t_r^{n+1}\right)
+
+    Parameters
+    ----------
+    cobj : idaes.core.base.components.ComponentData
+        Water component with ``cp_mass_coeff_c0``--``c4`` (J kg^-1 K^-(n+1)).
+    T : pyomo Var or expression
+        Temperature, K.
+    T_ref : pyomo Param or expression
+        Reference temperature, K.
+
+    Returns
+    -------
+    pyomo expression
+        Specific enthalpy, J kg^-1.
+    """
+    t = T - 273.15 * pyunits.K
+    t_r = T_ref - 273.15 * pyunits.K
+    return sum(
+        getattr(cobj, f"cp_mass_coeff_c{n}") / (n + 1) * (t ** (n + 1) - t_r ** (n + 1))
+        for n in range(_N_CP)
+    )
+
+
+class CpMolWaterLike:
+    r"""Molar heat capacity of a component in a water-like solution; ``cp_mol_liq_comp``.
+
+    Every component takes the specific heat capacity of water, so the solution has the mass
+    heat capacity of water at any composition; chemistry heat enters through the heats of
+    reaction:
+
+    .. math::
+
+       c_{p,j} = M_j\,c_{p,w}(T)
+
+    with c_p,w from :func:`cp_mass_water`. The c_p,w coefficients are built on the water
+    component only.
+    """
+
+    @staticmethod
+    def build_parameters(cobj: ComponentData) -> None:
+        """Create c_0--c_4 (J kg^-1 K^-(n+1)) on the water component.
+
+        Parameters
+        ----------
+        cobj : idaes.core.base.components.ComponentData
+            Component object; parameters are created only for water.
+        """
+        if cobj.local_name != SOLVENT or hasattr(cobj, "cp_mass_coeff_c0"):
+            return
+        for n in range(_N_CP):
+            u = pyunits.J / pyunits.kg / pyunits.K ** (n + 1)
+            cobj.add_component(f"cp_mass_coeff_c{n}", Var(units=u, doc=f"Water cp c{n}"))
+            set_param_from_config(cobj, param="cp_mass_coeff", index=f"c{n}")
+
+    @staticmethod
+    def return_expression(b: Any, cobj: ComponentData, T: Any) -> Any:
+        """Return c_p,j (J mol^-1 K^-1).
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        cobj : idaes.core.base.components.ComponentData
+            Component object.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Molar heat capacity, J mol^-1 K^-1.
+        """
+        return cobj.mw * cp_mass_water(b.params.get_component(SOLVENT), T)
+
+
+class EnthMolWaterLike:
+    r"""Molar enthalpy of a component in a water-like solution; ``enth_mol_liq_comp``.
+
+    No heats of formation; h_j = 0 at T_r = T_ref, the reference of the vapor package:
+
+    .. math::
+
+       h_j = M_j\,h_w(T) = M_j\int_{T_\mathrm{ref}}^{T} c_{p,w}\,dT
+
+    with h_w from :func:`enth_mass_water`.
+    """
+
+    @staticmethod
+    def build_parameters(cobj: ComponentData) -> None:
+        """Create the c_p,w coefficients on the water component if absent.
+
+        Parameters
+        ----------
+        cobj : idaes.core.base.components.ComponentData
+            Component object.
+        """
+        CpMolWaterLike.build_parameters(cobj)
+
+    @staticmethod
+    def return_expression(b: Any, cobj: ComponentData, T: Any) -> Any:
+        """Return h_j (J mol^-1) relative to T_ref.
+
+        Parameters
+        ----------
+        b : StateBlockData
+            State block.
+        cobj : idaes.core.base.components.ComponentData
+            Component object.
+        T : pyomo Var
+            Temperature, K.
+
+        Returns
+        -------
+        pyomo expression
+            Molar enthalpy, J mol^-1.
+        """
+        cw = b.params.get_component(SOLVENT)
+        return cobj.mw * enth_mass_water(cw, T, b.params.temperature_ref)
 
 
 # -----------------------------------------------------------------------------
@@ -1457,13 +1619,19 @@ def liquid_config(
     components = {}
     for j, (key, _, _) in SPECIES.items():
         data = {"mw": par[f"mw_{key}"], "diffus_D25": par[f"D25_{key}"]}
-        comp = {"parameter_data": data, "diffus_phase_comp": {"Liq": DiffusStokesEinstein}}
+        comp = {
+            "parameter_data": data,
+            "diffus_phase_comp": {"Liq": DiffusStokesEinstein},
+            "cp_mol_liq_comp": CpMolWaterLike,
+            "enth_mol_liq_comp": EnthMolWaterLike,
+        }
         if j == SOLVENT:
             comp["type"] = Solvent
             comp["dens_mol_liq_comp"] = DensMolWater
             comp["pressure_sat_comp"] = NIST
             data["dens_kell"] = {f"a{n}": par[f"rho_a{n}"] for n in range(6)}
             data["dens_kell"]["b"] = par["rho_b"]
+            data["cp_mass_coeff"] = {f"c{n}": par[f"cp{n}_w"] for n in range(_N_CP)}
             data["pressure_sat_comp_coeff"] = {i: par[f"{i}_w"] for i in ("A", "B", "C")}
         elif z[j] > 0:
             comp.update(type=Cation, charge=z[j])

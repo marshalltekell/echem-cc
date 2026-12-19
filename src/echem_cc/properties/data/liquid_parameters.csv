@@ -65,6 +65,11 @@ rho_a3,-46.170461E-06,kg m-3 K-3,Kell a3
 rho_a4,105.56302E-09,kg m-3 K-4,Kell a4
 rho_a5,-280.54253E-12,kg m-3 K-5,Kell a5
 rho_b,16.879850E-03,K-1,Kell denominator: 1 + b t
+cp0_w,4218.9402,J kg-1 K-1,Water specific heat capacity: cp_w = cp0 + cp1 t + cp2 t2 + cp3 t3 + cp4 t4 with t = T - 273.15 K (CRC 6-1 fit at 1 bar 0-99.6 C)
+cp1_w,-2.9168312,J kg-1 K-2,cp_w cp1
+cp2_w,7.2087223E-02,J kg-1 K-3,cp_w cp2
+cp3_w,-7.1703378E-04,J kg-1 K-4,cp_w cp3
+cp4_w,2.8499291E-06,J kg-1 K-5,cp_w cp4
 A_mu,-10.2602,-,mu_sol Vogel: ln(mu / Pa s) = A + B / (T - C) (CRC 6-1 fit)
 B_mu,458.24,K,mu_sol Vogel B
 C_mu,156.54,K,mu_sol Vogel C

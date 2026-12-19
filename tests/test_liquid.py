@@ -16,13 +16,21 @@ from echem_cc.properties.liquid import (
     DensMolWater,
     charges,
     conc_supporting_electrolyte,
+    cp_mass_water,
     liquid_config,
     scale_log_concentrations,
 )
 from echem_cc.properties.parameters import read_parameters
 
 MW_W = 0.018015268
-PROPS = ("dens_mol_phase", "visc_d_phase", "surf_tens_phase", "diffus_phase_comp")
+PROPS = (
+    "dens_mol_phase",
+    "visc_d_phase",
+    "surf_tens_phase",
+    "diffus_phase_comp",
+    "cp_mol_phase",
+    "enth_mol_phase",
+)
 
 
 def _state(T: float = 298.15) -> ConcreteModel:
@@ -114,6 +122,76 @@ def test_water_activity(state):
     m_sum = sum(value(conc["Liq", k]) for k in state.params.component_list if k != "H2O")
     expected = math.exp(-m_sum / 997.047 / 55.5084)
     assert value(state.act_phase_comp_true["Liq", "H2O"]) == pytest.approx(expected, rel=1e-5)
+
+
+# CRC Table 6-1 (IAPWS-95), liquid at 1 bar: t (C), cp (kJ kg-1 K-1), H (kJ kg-1)
+CRC_6_1 = (
+    (0.01, 4.2194, 0.10186),
+    (10, 4.1952, 42.118),
+    (20, 4.1841, 84.006),
+    (25, 4.1813, 104.92),
+    (30, 4.1798, 125.82),
+    (40, 4.1794, 167.62),
+    (50, 4.1813, 209.42),
+    (60, 4.1850, 251.25),
+    (70, 4.1901, 293.12),
+    (80, 4.1968, 335.05),
+    (90, 4.2052, 377.06),
+    (99.606, 4.2152, 417.50),
+)
+
+
+def _solution_state(T: float) -> ConcreteModel:
+    m = _state(T)
+    s = m.fs.sb[0]
+    for j, f in {"Na_+": 1.0, "HCO3_-": 0.5, "CO3_2-": 0.25, "Q_2-": 0.25, "QH2": 0.1}.items():
+        s.flow_mol_comp[j].fix(f)
+    return m
+
+
+def test_cp_water_crc():
+    # CRC Table 6-1: cp of water within 0.03 %; h(T) - h(25 C) within 20 J kg-1
+    m = _state()
+    s = m.fs.sb[0]
+    for t, cp, H in CRC_6_1:
+        s.temperature.fix(t + 273.15)
+        cp_w = value(cp_mass_water(s.params.H2O, s.temperature))
+        assert cp_w == pytest.approx(cp * 1e3, rel=3e-4)
+        h = value(s.enth_mol_phase_comp["Liq", "H2O"]) / MW_W
+        assert h == pytest.approx((H - 104.92) * 1e3, abs=20)
+
+
+@pytest.mark.parametrize("T", [278.15, 298.15, 323.15, 353.15])
+def test_cp_water_like(T):
+    # Water-like solution: cp_mass of the solution equals cp_w at any composition
+    m = _solution_state(T)
+    s = m.fs.sb[0]
+    cp_w = value(cp_mass_water(s.params.H2O, s.temperature))
+    assert value(s.cp_mass_phase["Liq"]) == pytest.approx(cp_w, rel=1e-12)
+    for j in ("H2O", "Q_2-", "Na_+"):
+        mw = value(s.params.get_component(j).mw)
+        assert value(s.cp_mol_phase_comp["Liq", j]) == pytest.approx(mw * cp_w, rel=1e-12)
+
+
+def test_enthalpy_reference():
+    # h_j = 0 at T_ref for every component
+    s = _solution_state(298.15).fs.sb[0]
+    assert value(s.enth_mol_phase["Liq"]) == pytest.approx(0, abs=1e-12)
+
+
+@pytest.mark.parametrize("T", [278.15, 298.15, 323.15, 353.15])
+def test_cp_is_d_enth_dT(T):
+    # cp_mol = d(enth_mol)/dT at fixed composition and P = P_ref (central difference)
+    m = _solution_state(T)
+    s = m.fs.sb[0]
+    cp = value(s.cp_mol_phase["Liq"])
+    dT = 1e-3
+    h = []
+    for Ti in (T + dT, T - dT):
+        s.temperature.fix(Ti)
+        h.append(value(s.enth_mol_phase["Liq"]))
+    assert (h[0] - h[1]) / (2 * dT) == pytest.approx(cp, rel=1e-7)
+    assert_units_consistent(s)
 
 
 def _equilibrium(T: float) -> ConcreteModel:
