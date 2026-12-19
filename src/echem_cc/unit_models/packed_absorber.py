@@ -1,4 +1,4 @@
-r"""Steady-state, isothermal packed absorber (verdox_pilot reference §4, §4.1, §4.2, §5.1, §6).
+r"""Steady-state packed absorber, isothermal or adiabatic (verdox_pilot reference §4--§6).
 
 Countercurrent gas-liquid column built from two ``ControlVolume1DBlock`` s on the staggered
 finite-difference grid of the IDAES ``PackedColumn``: the vapor flows forward (x = 0 at the
@@ -9,8 +9,10 @@ node x (x > 0) use the vapor state at x and the liquid state at prev(x).
 Liquid: the liquid property package (:mod:`echem_cc.properties.liquid`, SIT optional), with
 the inherent equilibria from the state block, and the rate reactions of
 :mod:`echem_cc.properties.liquid_reactions` per liquid volume A_CS f_L. Vapor: the vapor
-property package (:mod:`echem_cc.properties.vapor`). No energy or momentum balances: T and P
-are the unit's ``temperature`` and ``pressure`` at every node.
+property package (:mod:`echem_cc.properties.vapor`). No momentum balance: P is the unit's
+``pressure`` at every node. With ``energy_balance`` = ``"isothermal"`` (default) T is the
+unit's ``temperature`` at every node; with ``"adiabatic"`` each phase has an enthalpy balance
+(below).
 
 Gas-liquid transfer per unit length (mol m^-1 s^-1), the r_mt of §4 times the liquid volume
 per length A_CS f_L:
@@ -27,7 +29,32 @@ water (§4.1), with a_w of the local liquid; the water flux follows from it:
 
 .. math::
 
-   y_{\mathrm{H_2O}} = \frac{a_w\,p_\mathrm{sat}(T)}{P}
+   y_{\mathrm{H_2O}} = \frac{a_w\,p_\mathrm{sat}(T_L)}{P}
+
+Adiabatic energy balances per unit length (W m^-1), z in the vapor direction, after Saimpert
+et al. (2013) Eqs. 18-19 with the sensible heat of the transferred species in the liquid only
+(the printed equations put it in both phases), the interface at T_L, and the reaction heats of
+the rate and inherent reactions:
+
+.. math::
+
+   \frac{dH_G}{dz} = -Q - \sum_j N_j h_{G,j}(T_G)
+
+   -\frac{dH_L}{dz} = Q + \sum_j N_j\left[h_{G,j}(T_G) - h_{G,j}(T_L) + h_{L,j}(T_L)
+   - \Delta_\mathrm{abs}H_j(T_L)\right] - \sum_r \xi_r\,\Delta_rH_r(T_L)
+
+   Q = h a_e A_{CS}\left(T_G - T_L\right)
+
+with H_G = Σ F_G,j h_G,j(T_G) and H_L = Σ F_L,j h_L,j(T_L) the enthalpy flows of the property
+packages (h = 0 at T_ref in each phase), h a_e from
+:func:`~echem_cc.mass_transfer.heat_transfer.heat_transfer_coefficient_area` (Saimpert Eq. 38,
+D_G = D_CO2,g), Δ_abs H_j = Δ_sol H_j for CO2 and O2 and -Δ_vap H for H2O, and ξ_r the rate
+and inherent extents per unit length. Equivalently G c_p,G dT_G/dz = -Q. The liquid sensible
+enthalpy does not change with speciation (h_L,j = M_j h_w), so every reaction heat enters
+explicitly; the ``heat_of_reaction`` of ``ControlVolume1DBlock`` covers the rate reactions
+only, and the inherent reactions enter through its ``custom_term``. Q and N_j h_G,j(T_G)
+appear with opposite signs at the same vapor-liquid node pair and cancel in the sum of the
+two balances.
 
 Column parameters are read from a CSV (``data/packed_absorber_parameters.csv`` by default)
 and the packing parameters from :data:`echem_cc.mass_transfer.packing.DEFAULT_PARAMETERS`.
@@ -59,6 +86,7 @@ from idaes.core.util.constants import Constants
 from idaes.core.util.exceptions import ConfigurationError, InitializationError
 from idaes.core.util.model_serializer import StoreSpec, from_json, to_json
 from idaes.core.util.scaling import constraint_scaling_transform
+from idaes.models.properties.modular_properties.base.utility import get_method
 from pyomo.common.config import ConfigBlock, ConfigValue, In
 from pyomo.environ import (
     Constraint,
@@ -74,6 +102,7 @@ from pyomo.util.calc_var_value import calculate_variable_from_constraint
 
 from echem_cc.mass_transfer import packing
 from echem_cc.mass_transfer.enhancement import enhancement_factor, pseudo_first_order_constant
+from echem_cc.mass_transfer.heat_transfer import heat_transfer_coefficient_area
 from echem_cc.properties.liquid import SOLVENT, dens_mass_water, scale_log_concentrations
 from echem_cc.properties.parameters import read_parameters
 
@@ -125,6 +154,10 @@ Each balance is scaled by 1/max(|flow|, floor x inlet flow). Above the floor, a 
 resolved relative to its own flow; below it, relative to the phase flow, so a species at
 1e-15 of the phase flow (the lean feed's trace carbon) does not make its balance stiff."""
 
+DT_REF = 1.0
+"""float: temperature resolution of the enthalpy-balance scaling, K. Each enthalpy balance is
+divided by the inlet heat-capacity flow of its phase times DT_REF."""
+
 COEFF_FLOOR = 1e-30
 """float: lower limit of a coefficient's magnitude in its scaling factor, in the coefficient's
 units. The coefficients are positive at any physical state; the floor only guards against
@@ -159,7 +192,7 @@ _PHASE_CONFIG.declare(
 
 @declare_process_block_class("PackedAbsorber")
 class PackedAbsorberData(UnitModelBlockData):
-    r"""Steady-state isothermal countercurrent packed absorber (§4, §4.1, §4.2, §5.1, §6).
+    r"""Steady-state countercurrent packed absorber, isothermal or adiabatic (§4--§6).
 
     Attributes
     ----------
@@ -177,7 +210,8 @@ class PackedAbsorberData(UnitModelBlockData):
         Liquid holdup fraction f_L, dimensionless; fixed. With ``holdup`` = 1 it is set from
         the liquid inlet by :meth:`initialize` and :meth:`solve_warm`.
     temperature : pyomo Var
-        Column temperature, K; to be fixed by the user.
+        Column temperature, K; to be fixed by the user. With ``energy_balance`` =
+        ``"adiabatic"`` only the temperature of the isothermal initialization stages.
     pressure : pyomo Var
         Column pressure, Pa; to be fixed by the user.
     k_L : pyomo Var
@@ -191,6 +225,12 @@ class PackedAbsorberData(UnitModelBlockData):
     interphase_mass_transfer : pyomo Var
         Gas-to-liquid transfer N_j of CO2, O2 and H2O per unit length, mol m^-1 s^-1, per vapor
         node.
+    h_a_e : pyomo Var
+        Volumetric gas-liquid heat-transfer coefficient h a_e, W m^-3 K^-1, per vapor node;
+        adiabatic only.
+    interphase_heat_transfer : pyomo Var
+        Gas-to-liquid convective heat Q per unit length, W m^-1, per vapor node; adiabatic
+        only.
     co2_capture : pyomo Expression
         Fraction of the CO2 entering with the gas that is absorbed, dimensionless.
     """
@@ -230,6 +270,14 @@ class PackedAbsorberData(UnitModelBlockData):
             default=None,
             domain=In([None, 0, 1]),
             description="Holdup: 0 fixed f_L, 1 Billet-Schultes (default HOLDUP of the CSV)",
+        ),
+    )
+    CONFIG.declare(
+        "energy_balance",
+        ConfigValue(
+            default="isothermal",
+            domain=In(["isothermal", "adiabatic"]),
+            description="'isothermal' (T = temperature) or 'adiabatic' (enthalpy balances)",
         ),
     )
     CONFIG.declare(
@@ -275,6 +323,7 @@ class PackedAbsorberData(UnitModelBlockData):
         pk = read_parameters(cfg.packing_path or packing.DEFAULT_PARAMETERS)
         nfe = int(par["N_ELEM"][0]) if cfg.finite_elements is None else cfg.finite_elements
         self.holdup_mode = int(par["HOLDUP"][0]) if cfg.holdup is None else cfg.holdup
+        self.adiabatic = cfg.energy_balance == "adiabatic"
         if self.holdup_mode not in (0, 1):
             raise ConfigurationError(f"{self.name}: HOLDUP must be 0 or 1")
 
@@ -284,6 +333,8 @@ class PackedAbsorberData(UnitModelBlockData):
         self._build_rate_reactions()
         self._build_film_coefficients()
         self._build_transfer()
+        if self.adiabatic:
+            self._build_heat_transfer()
         self._build_ports_and_outputs()
 
     def _check_packages(self) -> None:
@@ -347,7 +398,9 @@ class PackedAbsorberData(UnitModelBlockData):
         """Add a steady-state 1D control volume with componentTotal balances and transfer.
 
         The phase with a reaction package in its config (the liquid) also gets reaction blocks
-        and rate reactions.
+        and rate reactions. With ``energy_balance`` = ``"adiabatic"`` each volume gets a total
+        enthalpy balance with heat and enthalpy transfer; the liquid also gets the heats of the
+        rate reactions and, as custom term, of the inherent reactions.
         """
         phase_cfg = self.config[name]
         reactive = "reaction_package" in phase_cfg
@@ -379,13 +432,22 @@ class PackedAbsorberData(UnitModelBlockData):
             has_phase_equilibrium=False,
             has_mass_transfer=True,
         )
+        if self.adiabatic:
+            cv.add_total_enthalpy_balances(
+                has_heat_of_reaction=reactive,
+                has_heat_transfer=True,
+                has_enthalpy_transfer=True,
+                custom_term=_inherent_heat(cv) if reactive else None,
+            )
         cv.apply_transformation()
 
     def _build_isothermal_isobaric(self) -> None:
         """Set T and P of every non-inlet state to the unit's temperature and pressure.
 
         Creates ``vapor_temperature_eqn``, ``vapor_pressure_eqn``, ``liquid_temperature_eqn``
-        and ``liquid_pressure_eqn``; the inlet states take T and P from the ports.
+        and ``liquid_pressure_eqn``; the inlet states take T and P from the ports. With
+        ``energy_balance`` = ``"adiabatic"`` the temperature equations are deactivated; the
+        initialization uses them.
         """
         time = self.flowsheet().time
         phases = (
@@ -404,6 +466,13 @@ class PackedAbsorberData(UnitModelBlockData):
                     f"{phase}_{prop}_eqn",
                     Constraint(time, cv.length_domain, rule=rule, doc=f"Uniform {phase} {prop}"),
                 )
+        if self.adiabatic:
+            for con in self._temperature_eqns():
+                con.deactivate()
+
+    def _temperature_eqns(self) -> list[Any]:
+        """The uniform-temperature constraints of both phases."""
+        return [self.vapor_temperature_eqn, self.liquid_temperature_eqn]
 
     def _build_rate_reactions(self) -> None:
         """Set the rate extents per unit length, A_CS f_L r_k (§6); inactive extents fixed at 0."""
@@ -621,6 +690,106 @@ class PackedAbsorberData(UnitModelBlockData):
             n = b.interphase_mass_transfer[t, vx.next(x), j] if j in TRANSFER_COMPONENTS else 0
             return term == n
 
+    def _build_heat_transfer(self) -> None:
+        r"""Create h a_e, Q and the heat and enthalpy transfer terms of both volumes.
+
+        Saimpert et al. (2013) Eqs. 18, 19 and 38, with the sensible heat of the transferred
+        species in the liquid only. At vapor node x, with T_L the liquid temperature at prev(x):
+
+        .. math::
+
+           Q = h a_e A_{CS}\left(T_G - T_L\right)
+
+           E_G = -\sum_j N_j h_{G,j}(T_G), \qquad
+           E_L = \sum_j N_j\left[h_{G,j}(T_G) - h_{G,j}(T_L) + h_{L,j}(T_L)
+           - \Delta_\mathrm{abs}H_j(T_L)\right]
+
+        The vapor volume gets heat -Q and enthalpy transfer E_G at x; the liquid volume gets
+        heat Q and enthalpy transfer E_L at prev(x).
+        """
+        time, vx = self.flowsheet().time, self.vapor_phase.length_domain
+        lx = self.liquid_phase.length_domain
+        u = pyunits
+        self.h_a_e = Var(time, vx, initialize=1e3, units=u.W / u.m**3 / u.K, doc="Volumetric h a_e")
+        self.interphase_heat_transfer = Var(
+            time, vx, initialize=0, units=u.W / u.m, doc="Gas-to-liquid heat per unit length"
+        )
+
+        # Saimpert Eq. 38, k_y a_e form, D_G = D_CO2,g
+        def h_a_e_rule(b: Any, t: Any, x: Any) -> Any:
+            vs = b.vapor_phase.properties[t, x]
+            return b.h_a_e[t, x] == heat_transfer_coefficient_area(
+                b.k_ya_e[t, x, "CO2"],
+                vs.cp_mol_phase["Vap"],
+                vs.dens_mol_phase["Vap"],
+                vs.therm_cond_phase["Vap"],
+                vs.diffus_phase_comp["Vap", "CO2"],
+            )
+
+        def q_rule(b: Any, t: Any, x: Any) -> Any:
+            ls, _ = b._liquid_at(t, x)
+            vs = b.vapor_phase.properties[t, x]
+            return b.interphase_heat_transfer[t, x] == (
+                b.h_a_e[t, x] * b.area_column * (vs.temperature - ls.temperature)
+            )
+
+        self._node_constraint("h_a_e_eqn", h_a_e_rule, doc="Heat-transfer coefficient")
+        self._node_constraint("interphase_heat_transfer_eqn", q_rule, doc="Convective heat")
+        self._node_constraint(
+            "vapor_heat_eqn",
+            lambda b, t, x: b.vapor_phase.heat[t, x] == -b.interphase_heat_transfer[t, x],
+            doc="Vapor heat term",
+        )
+        self._node_constraint(
+            "vapor_enthalpy_transfer_eqn",
+            lambda b, t, x: b.vapor_phase.enthalpy_transfer[t, x] == b._enthalpy_transfer(t, x)[0],
+            doc="Vapor enthalpy transfer term",
+        )
+
+        # Liquid node x receives the terms of vapor node next(x); x = 1 is the liquid inlet
+        @self.Constraint(time, lx, doc="Liquid heat term")
+        def liquid_heat_eqn(b: Any, t: Any, x: Any) -> Any:
+            if x == lx.last():
+                return Constraint.Skip
+            return b.liquid_phase.heat[t, x] == b.interphase_heat_transfer[t, vx.next(x)]
+
+        @self.Constraint(time, lx, doc="Liquid enthalpy transfer term")
+        def liquid_enthalpy_transfer_eqn(b: Any, t: Any, x: Any) -> Any:
+            if x == lx.last():
+                return Constraint.Skip
+            return b.liquid_phase.enthalpy_transfer[t, x] == b._enthalpy_transfer(t, vx.next(x))[1]
+
+    def _enthalpy_transfer(self, t: Any, x: Any) -> tuple[Any, Any]:
+        """Return the enthalpy transfer (E_G, E_L) of vapor node x, W m^-1.
+
+        See :meth:`_build_heat_transfer`; E_L is applied at liquid node prev(x).
+        """
+        ls, _ = self._liquid_at(t, x)
+        vs = self.vapor_phase.properties[t, x]
+        e_g, e_l = 0, 0
+        for j in TRANSFER_COMPONENTS:
+            n = self.interphase_mass_transfer[t, x, j]
+            h_g = vs.enth_mol_phase_comp["Vap", j]
+            h_g_tl = get_method(vs, "enth_mol_ig_comp", j)(
+                vs, vs.params.get_component(j), ls.temperature
+            )
+            dh_abs = -ls.dh_vap_H2O if j == SOLVENT else ls.dh_sol_comp[j]
+            e_g -= n * h_g
+            e_l += n * (h_g - h_g_tl + ls.enth_mol_phase_comp["Liq", j] - dh_abs)
+        return e_g, e_l
+
+    def _energy_eqns(self) -> list[Any]:
+        """Enthalpy balances, Q and the heat and enthalpy transfer links (adiabatic)."""
+        return [
+            self.vapor_phase.enthalpy_balances,
+            self.liquid_phase.enthalpy_balances,
+            self.interphase_heat_transfer_eqn,
+            self.vapor_heat_eqn,
+            self.vapor_enthalpy_transfer_eqn,
+            self.liquid_heat_eqn,
+            self.liquid_enthalpy_transfer_eqn,
+        ]
+
     def _build_ports_and_outputs(self) -> None:
         """Create the four ports and ``co2_capture``."""
         self.add_inlet_port(name="vapor_inlet", block=self.vapor_phase)
@@ -684,7 +853,11 @@ class PackedAbsorberData(UnitModelBlockData):
         - material balances: by the component flow;
         - rate extents: by the gross forward rate (the net rate vanishes at equilibrium);
         - transfer rates and CV transfer terms: by the transfer driving force or the term;
-        - film coefficients and E: by their value.
+        - film coefficients and E: by their value;
+        - adiabatic: enthalpy balances and enthalpy flows by the inlet heat-capacity flow of
+          the phase times :data:`DT_REF` (or the enthalpy flow if larger), Q by
+          h a_e A_CS DT_REF or Q, and the heat and enthalpy transfer terms by their value,
+          floored at floor times the smaller inlet heat-capacity flow times DT_REF per length.
 
         Parameters
         ----------
@@ -742,14 +915,40 @@ class PackedAbsorberData(UnitModelBlockData):
             for k, con in eqn.items():
                 _sc(con, value(var[k]), COEFF_FLOOR)
 
+        if self.adiabatic:
+            self._scale_energy(_sc, floor, vin, lin)
+
+    def _scale_energy(self, _sc: Callable, floor: float, vin: Any, lin: Any) -> None:
+        """Scale the enthalpy balances and heat-transfer constraints (see :meth:`scale`)."""
+        dt = DT_REF * pyunits.K
+        e_v = value(vin.flow_mol * vin.cp_mol_phase["Vap"] * dt)
+        e_l = value(sum(lin.flow_mol_comp.values()) * lin.cp_mol_phase["Liq"] * dt)
+        for cv, e in ((self.vapor_phase, e_v), (self.liquid_phase, e_l)):
+            for con in cv.enthalpy_balances.values():
+                _sc(con, e, e)
+            for k, con in cv.enthalpy_flow_linking_constraint.items():
+                _sc(con, value(cv._enthalpy_flow[k]), e)
+        e_n = floor * min(e_v, e_l) / value(self.length_column)  # per unit length
+        for k, con in self.interphase_heat_transfer_eqn.items():
+            q_ref = value(self.h_a_e[k] * self.area_column * dt)
+            _sc(con, max(q_ref, abs(value(self.interphase_heat_transfer[k]))), e_n)
+        for eqn, var in (
+            (self.vapor_heat_eqn, self.vapor_phase.heat),
+            (self.vapor_enthalpy_transfer_eqn, self.vapor_phase.enthalpy_transfer),
+            (self.liquid_heat_eqn, self.liquid_phase.heat),
+            (self.liquid_enthalpy_transfer_eqn, self.liquid_phase.enthalpy_transfer),
+        ):
+            for k, con in eqn.items():
+                _sc(con, value(var[k]), e_n)
+
     def _film_eqns(self) -> list[tuple[Any, Any]]:
-        """(Constraint, Var) of the film and overall coefficients."""
+        """(Constraint, Var) of the film and overall coefficients and, adiabatic, h a_e."""
         return [
             (self.k_L_eqn, self.k_L),
             (self.k_La_e_eqn, self.k_La_e),
             (self.k_ya_e_eqn, self.k_ya_e),
             (self.K_ya_e_eqn, self.K_ya_e),
-        ]
+        ] + ([(self.h_a_e_eqn, self.h_a_e)] if self.adiabatic else [])
 
     def _coefficient_eqns(self) -> list[tuple[Any, Any]]:
         """(Constraint, Var) of the film coefficients and, with the E model, E."""
@@ -853,6 +1052,8 @@ class PackedAbsorberData(UnitModelBlockData):
         4. CO2 and O2 transfer with E = 1, K_ya_e ramped over :data:`K_CONTINUATION`.
         5. Enhancement: E ramped from 1 over :data:`E_CONTINUATION` to the §5.1 value
            (``"model"``) or the user's fixed E.
+        6. Adiabatic only: stages 1-5 run isothermal at ``temperature``; the temperature
+           equations are then replaced by the enthalpy balances.
 
         Parameters
         ----------
@@ -880,6 +1081,11 @@ class PackedAbsorberData(UnitModelBlockData):
             init_log.info(f"{stage}: optimal")
 
         e_user = {k: value(self.enhancement_factor[k]) for k in self._transfer_nodes()}
+        if self.adiabatic:
+            for con in self._energy_eqns():
+                con.deactivate()
+            for con in self._temperature_eqns():
+                con.activate()
         flags = self._init_feed_state(
             vapor_phase_state_args, liquid_phase_state_args, outlvl, solver, optarg
         )
@@ -905,6 +1111,9 @@ class PackedAbsorberData(UnitModelBlockData):
             self.enhancement_factor.unfix()
             self.enhancement_factor_eqn.activate()
             solve("stage 5 (E model)")
+        if self.adiabatic:
+            self._init_energy_balances()
+            solve("stage 6 (energy balances)")
 
         self.vapor_phase.release_state(flags[0], outlvl)
         self.liquid_phase.release_state(flags[1], outlvl)
@@ -999,9 +1208,58 @@ class PackedAbsorberData(UnitModelBlockData):
         self.interphase_mass_transfer_eqn.activate()
         return k0
 
+    def _init_energy_balances(self) -> None:
+        """Stage 6: evaluate Q and the transfer terms, then switch to the enthalpy balances."""
+        for eqn, var in (
+            (self.interphase_heat_transfer_eqn, self.interphase_heat_transfer),
+            (self.vapor_heat_eqn, self.vapor_phase.heat),
+            (self.vapor_enthalpy_transfer_eqn, self.vapor_phase.enthalpy_transfer),
+            (self.liquid_heat_eqn, self.liquid_phase.heat),
+            (self.liquid_enthalpy_transfer_eqn, self.liquid_phase.enthalpy_transfer),
+        ):
+            for k, con in eqn.items():
+                calculate_variable_from_constraint(var[k], con)
+        for con in self._temperature_eqns():
+            con.deactivate()
+        for con in self._energy_eqns():
+            con.activate()
+
     def _e_model_values(self) -> dict:
         """E of §5.1 evaluated at the current state of each transfer node."""
         return {(t, x): value(self._enhancement_model(t, x)) for t, x in self._transfer_nodes()}
+
+
+def _inherent_heat(cv: Any) -> Callable[[Any, Any], Any]:
+    r"""Return the custom enthalpy term of the inherent reactions of control volume cv.
+
+    ``ControlVolume1DBlock`` heat_of_reaction covers rate and equilibrium reactions only:
+
+    .. math::
+
+       -\sum_{r\ \mathrm{inherent}} \xi_r\,\Delta_rH_r(T_L)
+
+    Parameters
+    ----------
+    cv : ControlVolume1DBlock
+        Liquid control volume, with ``inherent_reaction_extent`` (mol m^-1 s^-1) if the
+        package has inherent reactions.
+
+    Returns
+    -------
+    callable
+        f(t, x) giving the heat per unit length, W m^-1 (0 without inherent reactions).
+    """
+
+    def term(t: Any, x: Any) -> Any:
+        if not hasattr(cv, "inherent_reaction_extent"):
+            return 0
+        sb = cv.properties[t, x]
+        return -sum(
+            cv.inherent_reaction_extent[t, x, r] * sb.dh_rxn[r]
+            for r in sb.params.inherent_reaction_idx
+        )
+
+    return term
 
 
 def _copy_values(src: Any, dst: Any) -> None:

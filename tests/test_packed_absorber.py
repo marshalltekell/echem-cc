@@ -1,4 +1,4 @@
-"""Tests for the steady-state packed absorber (verdox_pilot reference §4, §4.1, §4.2, §5.1, §6)."""
+"""Tests for the steady-state packed absorber (verdox_pilot reference §4--§6, Saimpert 2013)."""
 
 import math
 from itertools import pairwise
@@ -17,7 +17,7 @@ from echem_cc.mass_transfer.enhancement import enhancement_factor, pseudo_first_
 from echem_cc.mass_transfer.packing import G_ACC, H_REF, M_AIR
 from echem_cc.properties.liquid import SOLVENT, DensMolWater, dens_mass_water, liquid_config
 from echem_cc.properties.liquid_reactions import liquid_reaction_config
-from echem_cc.properties.vapor import vapor_config
+from echem_cc.properties.vapor import EnthMolIG, vapor_config
 from echem_cc.unit_models.packed_absorber import PackedAbsorber
 
 NFE = 3
@@ -40,10 +40,17 @@ QUINONE = ("Q", "Q_-", "Q_2-", "QH", "QH_-", "QH2", "Q(CO2)_2-", "Q(CO2)2_2-")
 QUINONE += ("Q(CO2)_-", "Q(CO2)2_-")
 BAL_REL = 1e-6
 """float: relative tolerance of the element balances."""
+T_GAS = 313.15
+"""float: gas feed temperature of the adiabatic tests, K."""
+H_LARGE = 1e4
+"""float: factor on h a_e of the large-h limit."""
 
 
 def _build(
-    enhancement: str = "model", equilibrium: tuple[str, ...] = ("R1",), nfe: int = NFE
+    enhancement: str = "model",
+    equilibrium: tuple[str, ...] = ("R1",),
+    nfe: int = NFE,
+    energy_balance: str = "isothermal",
 ) -> ConcreteModel:
     m = ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
@@ -55,6 +62,7 @@ def _build(
     m.fs.abs = PackedAbsorber(
         finite_elements=nfe,
         enhancement=enhancement,
+        energy_balance=energy_balance,
         vapor_phase={"property_package": m.fs.vap},
         liquid_phase={"property_package": m.fs.liq, "reaction_package": m.fs.rxn},
     )
@@ -230,3 +238,99 @@ def test_solve_warm(tmp_path):
     assert value(u2.co2_capture[0]) == pytest.approx(capture0, rel=1e-6)
     assert value(u2.holdup_liq) == pytest.approx(u2.holdup_from_inlet(), rel=1e-12)
     assert value(u2.holdup_liq) == pytest.approx(f_L0, rel=1e-6)
+
+
+# --- Adiabatic --------------------------------------------------------------------------------
+
+
+def _adiabatic() -> ConcreteModel:
+    m = _build(enhancement="model", energy_balance="adiabatic")
+    m.fs.abs.vapor_inlet.temperature[0].fix(T_GAS)
+    return m
+
+
+@pytest.fixture(scope="module")
+def adiabatic():
+    m = _adiabatic()
+    m.fs.abs.initialize()
+    return m
+
+
+def test_isothermal_has_no_energy_balances():
+    u = _build().fs.abs
+    assert not hasattr(u.vapor_phase, "enthalpy_balances")
+    assert not hasattr(u.liquid_phase, "enthalpy_balances")
+    assert not hasattr(u, "h_a_e")
+
+
+def test_adiabatic_dof_and_units():
+    m = _adiabatic()
+    assert degrees_of_freedom(m) == 0
+    assert_units_consistent(m)
+
+
+def _enthalpy_flow(u, x):
+    """H_G at vapor node x plus H_L at liquid node x, W."""
+    vs = u.vapor_phase.properties[0, x]
+    ls = u.liquid_phase.properties[0, x]
+    h_g = value(vs.flow_mol * vs.enth_mol_phase["Vap"])
+    h_l = sum(value(f * ls.enth_mol_phase_comp["Liq", j]) for j, f in ls.flow_mol_comp.items())
+    return h_g, h_l
+
+
+def test_overall_enthalpy_balance(adiabatic):
+    # Sum of the gas and liquid balances: Q and N_j h_G,j(T_G) cancel at each node pair; the
+    # outlet-minus-inlet enthalpy equals the heats of transfer and reaction at T_L
+    u = adiabatic.fs.abs
+    vx = u.vapor_phase.length_domain
+    x0, x1 = vx.first(), vx.last()
+    h_g_in, _ = _enthalpy_flow(u, x0)
+    h_g_out, h_l_in = _enthalpy_flow(u, x1)
+    _, h_l_out = _enthalpy_flow(u, x0)
+    delta = h_g_out + h_l_out - h_g_in - h_l_in
+
+    rate_idx = list(adiabatic.fs.rxn.rate_reaction_idx)
+    inh_idx = list(adiabatic.fs.liq.inherent_reaction_idx)
+    source, magnitude = 0.0, 0.0
+    for t, x in u._transfer_nodes():
+        xl = vx.prev(x)
+        dz = (x - xl) * value(u.length_column)
+        ls, rb = u._liquid_at(t, x)
+        vs = u.vapor_phase.properties[t, x]
+        T_L = value(ls.temperature)
+        terms = []
+        for j in ("CO2", "O2", "H2O"):
+            n = value(u.interphase_mass_transfer[t, x, j])
+            h_g = value(EnthMolIG.return_expression(vs, vs.params.get_component(j), T_L))
+            dh = -value(ls.dh_vap_H2O) if j == SOLVENT else value(ls.dh_sol_comp[j])
+            terms.append(n * (value(ls.enth_mol_phase_comp["Liq", j]) - h_g - dh))
+        for r in rate_idx:
+            terms.append(-value(u.liquid_phase.rate_reaction_extent[t, xl, r] * rb.dh_rxn[r]))
+        for r in inh_idx:
+            terms.append(-value(u.liquid_phase.inherent_reaction_extent[t, xl, r] * ls.dh_rxn[r]))
+        source += dz * sum(terms)
+        magnitude += dz * sum(abs(v) for v in terms)
+    assert magnitude > 0
+    assert delta == pytest.approx(source, abs=BAL_REL * magnitude)
+
+
+def _temperature_gaps(u):
+    """|T_G(x) - T_L(prev x)| at the transfer nodes, K."""
+    return [
+        abs(value(u.vapor_phase.properties[t, x].temperature - u._liquid_at(t, x)[0].temperature))
+        for t, x in u._transfer_nodes()
+    ]
+
+
+def test_large_h_limit():
+    # h a_e x H_LARGE: T_G -> T_L at every node pair, the gap falls about as 1/h
+    m = _adiabatic()
+    u = m.fs.abs
+    u.initialize()
+    gap0 = max(_temperature_gaps(u))
+    assert gap0 > 0.1
+    u.h_a_e_eqn.deactivate()
+    for k in u.h_a_e_eqn:
+        u.h_a_e[k].fix(H_LARGE * value(u.h_a_e[k]))
+    u.solve_warm()
+    assert max(_temperature_gaps(u)) < 10 / H_LARGE * gap0
