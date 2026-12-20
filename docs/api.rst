@@ -25,6 +25,9 @@ Properties
 .. automodule:: echem_cc.properties.electrode
    :members:
 
+.. automodule:: echem_cc.properties.feed
+   :members:
+
 Mass transfer
 -------------
 

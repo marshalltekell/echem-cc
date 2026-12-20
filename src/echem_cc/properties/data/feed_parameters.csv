@@ -1,0 +1,13 @@
+Parameter,Value,Units,Description (no commas)
+C_Q,500,mol m-3,Total quinone concentration of each feed
+pH_IN,12,-,pH of each feed before equilibration with the gas (CO2-free; sets Na+)
+SOC_OX_US,0.875,-,State of charge of the oxidation feed upstream of the cell (stripper outlet)
+P_OX_US,30000,Pa,Total gas pressure in equilibrium with the oxidation feed upstream of the cell
+y_CO2_OX_US,1,-,CO2 mole fraction in equilibrium with the oxidation feed upstream of the cell (dry basis)
+y_O2_OX_US,0,-,O2 mole fraction in equilibrium with the oxidation feed upstream of the cell (dry basis)
+RH_OX_US,0,-,Relative humidity at T of the gas in equilibrium with the oxidation feed upstream of the cell
+SOC_RED_US,0.125,-,State of charge of the reduction feed upstream of the cell (degassed oxidizer outlet)
+P_RED_US,30000,Pa,Total gas pressure in equilibrium with the reduction feed upstream of the cell
+y_CO2_RED_US,1,-,CO2 mole fraction in equilibrium with the reduction feed upstream of the cell (dry basis)
+y_O2_RED_US,0,-,O2 mole fraction in equilibrium with the reduction feed upstream of the cell (dry basis)
+RH_RED_US,0,-,Relative humidity at T of the gas in equilibrium with the reduction feed upstream of the cell
