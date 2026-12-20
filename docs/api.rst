@@ -48,3 +48,6 @@ Unit models
 
 .. automodule:: echem_cc.unit_models.packed_absorber
    :members:
+
+.. automodule:: echem_cc.unit_models.flow_cell
+   :members:
