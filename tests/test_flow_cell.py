@@ -55,6 +55,7 @@ def _build(c_in: dict[str, dict[str, float]] | None = None, **kw: object) -> Con
         property_package=m.fs.liq, **liquid_reaction_config(equilibrium=EQUILIBRIUM)
     )
     kw.setdefault("finite_elements", NFE)
+    kw.setdefault("electrode", False)
     m.fs.cell = FlowCell(property_package=m.fs.liq, reaction_package=m.fs.rxn, **kw)
     u = m.fs.cell
     u.temperature.fix(T)

@@ -5,3 +5,6 @@ elec_l,0.27386,m,Electrode length along the flow
 elec_comp,0.3,-,Felt compression
 R_SEP,1.00E-04,ohm m2,Separator area-specific resistance
 N_ELEM,20,-,Finite elements in the length domain
+N_QUAD,100,-,Quadrature nodes in the felt
+TAU_MAX,8,-,Deepest quadrature node in tau
+BETA,10,-,Clustering of the quadrature nodes at the separator
