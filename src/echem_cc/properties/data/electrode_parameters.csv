@@ -1,0 +1,3 @@
+Parameter,Value,Units,Description (no commas)
+k_e,1.0E-03,m s-1,Heterogeneous rate constant of every electrode couple
+alpha,0.5,-,Electron transfer coefficient of every electrode couple

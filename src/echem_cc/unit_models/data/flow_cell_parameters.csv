@@ -1,0 +1,7 @@
+Parameter,Value,Units,Description (no commas)
+N_ST,5,-,Number of cells in the stack in parallel
+elec_w,0.27386,m,Electrode width perpendicular to the flow
+elec_l,0.27386,m,Electrode length along the flow
+elec_comp,0.3,-,Felt compression
+R_SEP,1.00E-04,ohm m2,Separator area-specific resistance
+N_ELEM,20,-,Finite elements in the length domain

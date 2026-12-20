@@ -22,6 +22,9 @@ Properties
 .. automodule:: echem_cc.properties.liquid_reactions
    :members:
 
+.. automodule:: echem_cc.properties.electrode
+   :members:
+
 Mass transfer
 -------------
 
@@ -32,6 +35,9 @@ Mass transfer
    :members:
 
 .. automodule:: echem_cc.mass_transfer.heat_transfer
+   :members:
+
+.. automodule:: echem_cc.mass_transfer.felt
    :members:
 
 Unit models

@@ -1,0 +1,5 @@
+Parameter,Value,Units,Description (no commas)
+z,0.00475,m,Felt thickness uncompressed
+a_elec,3.29E+04,m2 m-3,Electrochemically active area per uncompressed felt volume
+D_fiber,0.000005,m,Felt fiber diameter
+rho_lyte,1.15,ohm m,Effective electrolyte resistivity in the felt (includes porosity)
