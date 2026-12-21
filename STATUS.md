@@ -1,6 +1,6 @@
 # echem-cc: status
 
-Updated 2026-12-20 (flow-cell port started; adiabatic PackedAbsorber 2026-12-19).
+Updated 2026-12-21 (flow-cell option A merged, option B set aside; adiabatic PackedAbsorber 2026-12-19).
 
 ## Components
 
@@ -27,8 +27,7 @@ Updated 2026-12-20 (flow-cell port started; adiabatic PackedAbsorber 2026-12-19)
 ## Electrochemical flow cell (started 2026-12-20)
 
 Port of the verdox_stack cell to an equation-oriented IDAES unit, co-current first. Plan, decisions and scratch
-results in `.implementation/flow_cell/README.md`; the prompt for the next session is
-`.implementation/flow_cell/next_session_prompt_stage7b.md`.
+results in `.implementation/flow_cell/README.md`.
 
 - Option A agreed:
   - No reactions in the fiber film (-9.9 % in I against the full film).
@@ -64,8 +63,15 @@ results in `.implementation/flow_cell/README.md`; the prompt for the next sessio
   equilibrium limit (extrapolated in k) to <= 2.7e-5 in i and 1.3e-5 i/(F b) in the sources; charge exact.
   Agreed: FILM_N 10 (uniform), N_QUAD 50 for option B (i 3.7e-5 vs N_QUAD 200); unit about 1.6 M Vars at nfe 20,
   3.2 M at nfe 40.
-- Next: option B in `FlowCell`. Still open from Stage 5: near-singular
-  continuation step at 0.39-0.44 V (nfe 40), first-order length error (0.33 % in I at nfe 40), IPOPT `output_file`.
+- Stage 7b (set aside, branch `flow-cell-option-b`, not merged): option B in `FlowCell` (`film_reactions`). At nfe 1
+  it reproduces the Stage 7 slice to round-off (i <= 2e-13). At nfe 4 (0.33 M Vars, 3.6 GB, about 65 s per 50 mV
+  step) I = 63.13 A at 0.1 V (option A 51.50 A, +23 %), but MUMPS and MA57 stall inside the numeric factorization
+  at some continuation steps (cause not found; dense node columns removed without effect). Too slow for flowsheet
+  use as it stands. Options if resumed: option A with a correction fitted to option B, or each node's film and
+  felt solved implicitly (bulk-sized model).
+- Open from Stage 5: near-singular continuation step at 0.39-0.44 V (nfe 40), first-order length error (0.33 % in
+  I at nfe 40), IPOPT `output_file`; a continuation step can run far past its CPU limit (IPOPT checks it only
+  between iterations; a wall-clock limit is on `flow-cell-option-b`).
 
 ## Open (PackedAbsorber)
 
