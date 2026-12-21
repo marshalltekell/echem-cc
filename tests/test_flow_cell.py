@@ -1,8 +1,12 @@
-"""Tests for the flow-cell unit scaffold (echem_cc.unit_models.flow_cell)."""
+"""Tests for the flow-cell unit (echem_cc.unit_models.flow_cell)."""
+
+import itertools
+import math
 
 import numpy as np
 import pytest
 from idaes.core import FlowsheetBlock
+from idaes.core.util.constants import Constants
 from idaes.core.util.model_statistics import degrees_of_freedom
 from idaes.models.properties.modular_properties import (
     GenericParameterBlock,
@@ -12,10 +16,21 @@ from pyomo.environ import ConcreteModel, value
 from pyomo.environ import units as pyunits
 from pyomo.util.check_units import assert_units_consistent, assert_units_equivalent
 
-from echem_cc.properties import feed
+from echem_cc.properties import electrode, feed
+from echem_cc.properties.electrode import COUPLES
 from echem_cc.properties.liquid import SOLVENT, liquid_config
 from echem_cc.properties.liquid_reactions import liquid_reaction_config
-from echem_cc.unit_models.flow_cell import SIDES, FlowCell, flow_cell_parameters
+from echem_cc.unit_models.flow_cell import (
+    COUPLE_SPECIES,
+    NU,
+    SIDES,
+    FlowCell,
+    film_numpy,
+    flow_cell_parameters,
+    interval_rule,
+    quadrature_nodes,
+    zero_current_numpy,
+)
 
 U = pyunits
 T = 298.15
@@ -47,7 +62,9 @@ def _fed(c: float) -> float:
     return c if c > 0 else ABSENT
 
 
-def _build(c_in: dict[str, dict[str, float]] | None = None, **kw: object) -> ConcreteModel:
+def _build(
+    c_in: dict[str, dict[str, float]] | None = None, flow: float = FLOW, **kw: object
+) -> ConcreteModel:
     m = ConcreteModel()
     m.fs = FlowsheetBlock(dynamic=False)
     m.fs.liq = GenericParameterBlock(**liquid_config(equilibrium=EQUILIBRIUM))
@@ -65,7 +82,7 @@ def _build(c_in: dict[str, dict[str, float]] | None = None, **kw: object) -> Con
         port = getattr(u, f"{side}_inlet")
         for j in m.fs.liq.component_list:
             c = 1.0 if c_in is None else _fed(c_in[side][j])
-            port.flow_mol_comp[0, j].fix(c * FLOW)
+            port.flow_mol_comp[0, j].fix(c * flow)
         port.temperature[0].fix(T)
         port.pressure[0].fix(P)
     return m
@@ -244,3 +261,258 @@ def test_counter_current_raises():
 def test_unknown_flow_arrangement_raises():
     with pytest.raises(ValueError):
         _build(flow_arrangement="cross")
+
+
+# =================================================================================================
+# Electrode (option A)
+# =================================================================================================
+
+CELL_FLOW = 3e-5
+"""float: port flow of each side in the electrode tests, m^3 s^-1: V_DOT (1 + RR) of the
+verdox_stack defaults (5e-6 (1 + 5)), the Stage 5 operating point."""
+DV = 0.1
+"""float: cell voltage of the electrode tests, V."""
+I_NFE4 = 51.497766
+"""float: current of one cell at DV, nfe 4 and CELL_FLOW, A (Stage 5,
+``.implementation/flow_cell/stage5/nfe4.json``); regression value."""
+ELECTRONS = {
+    "Q": 0, "Q_-": 1, "Q_2-": 2, "QH": 1, "QH_-": 2, "QH2": 2,
+    "Q(CO2)_-": 1, "Q(CO2)_2-": 2, "Q(CO2)2_-": 1, "Q(CO2)2_2-": 2,
+}  # fmt: skip
+"""dict: electrons stored per quinone species, relative to Q."""
+K_D = 2e-4
+"""float: film mass-transfer coefficient D/δ of the film tests, m s^-1 (about the cell's)."""
+
+
+def _inverse_thermal_voltage() -> float:
+    """F/(R T) at T, V^-1."""
+    return value(Constants.faraday_constant / (Constants.gas_constant * T * U.K))
+
+
+def _kinetics() -> tuple[float, float]:
+    """k_e (m s^-1) and alpha of the electrode CSV."""
+    par = electrode.electrode_parameters()
+    return value(U.convert(par["k_e"], U.m / U.s)), value(par["alpha"])
+
+
+def _nernst(c: dict[str, float], e0_1: float) -> float:
+    """Nernst potential of couple 1, E°_1 + ln(c_Q/c_Q-)/f, V."""
+    return e0_1 + math.log(c["Q"] / c["Q_-"]) / _inverse_thermal_voltage()
+
+
+@pytest.fixture(scope="module")
+def formal(feeds) -> dict[int, float]:
+    """Formal potentials of the couples at T, V."""
+    pk = _build()
+    e0 = electrode.formal_potentials(pk.fs.liq, pk.fs.rxn, T)
+    return {i: value(e) for i, e in e0.items()}
+
+
+@pytest.fixture(scope="module")
+def electrode_cell(feeds, formal):
+    """Cell with the electrode, nfe 4, fed at the feed equilibria at CELL_FLOW.
+
+    Initialized at the zero-current cell voltage DV_oc (difference of the couple-1 Nernst
+    potentials of the feeds), where the results are recorded, then moved to DV.
+
+    Returns
+    -------
+    tuple
+        Model at DV, the zero-current record (dict) and DV_oc (V).
+    """
+    m = _build(feeds, flow=CELL_FLOW, electrode=True)
+    u = m.fs.cell
+    dv_oc = _nernst(feeds["oxidation"], formal[1]) - _nernst(feeds["reduction"], formal[1])
+    u.cell_voltage.fix(dv_oc)
+    u.initialize()
+    zero = {"i": {}, "E_z": {}, "c_out": {}}
+    for side in SIDES:
+        cv = getattr(u, side)
+        for (t, x), b in getattr(u, f"{side}_electrode").items():
+            zero["i"][side, x] = value(b.i)
+            zero["E_z"][side, x] = value(b.E_z)
+        out = cv.properties[0, cv.length_domain.last()]
+        zero["c_out"][side] = {
+            j: value(out.conc_mol_phase_comp_true["Liq", j]) for j in m.fs.liq.component_list
+        }
+    u.voltage_continuation(DV)
+    return m, zero, dv_oc
+
+
+def test_quadrature_nodes():
+    """Ends, monotone, uniform in ζ, spacing at the separator about 1/(1 + β) of the deep."""
+    n, tau_max, beta = 100, 8.0, 10.0
+    tau = quadrature_nodes(n, tau_max, beta)
+    assert len(tau) == n and tau[0] == 0.0 and tau[-1] == tau_max
+    assert all(b > a for a, b in itertools.pairwise(tau))
+    zeta = [x + beta * (1 - math.exp(-x)) for x in tau]
+    assert np.allclose(np.diff(zeta), zeta[-1] / (n - 1), rtol=1e-12, atol=0)
+    # dζ/dτ = 1 + β e^-τ; the ratio is that of the end slopes up to O(h)
+    ratio = (tau[1] - tau[0]) / (tau[-1] - tau[-2])
+    assert ratio == pytest.approx((1 + beta * math.exp(-tau_max)) / (1 + beta), rel=2e-2)
+    assert np.allclose(quadrature_nodes(9, 2.0, 0.0), np.linspace(0, 2, 9), rtol=0, atol=1e-15)
+
+
+def test_interval_rule_exact_for_cubics():
+    """Each interval and the composite rule integrate 1, τ, τ^2, τ^3 exactly on a non-uniform grid."""
+    tau = np.array(quadrature_nodes(12, 8.0, 10.0))
+    q = interval_rule(list(tau))
+    assert len(q) == len(tau) - 1
+    for p in range(4):
+        g = tau**p
+        for k, qk in enumerate(q):
+            exact = (tau[k + 1] ** (p + 1) - tau[k] ** (p + 1)) / (p + 1)
+            assert sum(c * g[m] for m, c in qk.items()) == pytest.approx(exact, rel=1e-11), (p, k)
+        total = sum(c * g[m] for qk in q for m, c in qk.items())
+        assert total == pytest.approx(tau[-1] ** (p + 1) / (p + 1), rel=1e-12), p
+
+
+def test_interval_rule_uniform_coefficients():
+    """On a uniform grid: (h/24)(-1, 13, 13, -1) inside, (h/24)(9, 19, -5, 1) at the first interval."""
+    h = 0.3
+    q = interval_rule([h * k for k in range(8)])
+    assert [q[0][m] for m in range(4)] == pytest.approx(
+        [h / 24 * c for c in (9, 19, -5, 1)], rel=1e-12
+    )
+    assert [q[3][m] for m in range(2, 6)] == pytest.approx(
+        [h / 24 * c for c in (-1, 13, 13, -1)], rel=1e-12
+    )
+    assert [q[6][m] for m in range(4, 8)] == pytest.approx(
+        [h / 24 * c for c in (1, -5, 19, 9)], rel=1e-12
+    )
+
+
+def _bulk(feeds: dict, side: str) -> np.ndarray:
+    return np.array([_fed(feeds[side][s]) for s in COUPLE_SPECIES])
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("dE", [-0.2, 0.2])
+def test_film_numpy(feeds, formal, side, dE):
+    """Surface balances (B), their E-derivative (S) by central differences, and c^0 > 0."""
+    k_e, alpha = _kinetics()
+    f = _inverse_thermal_voltage()
+    c_b = _bulk(feeds, side)
+    k_d = K_D * np.linspace(0.8, 1.2, len(COUPLE_SPECIES))
+    E = zero_current_numpy(c_b, k_d, formal, k_e, alpha, f) + dE
+    c0, sig, v, vp = film_numpy(E, c_b, k_d, formal, k_e, alpha, f)
+    N = np.array([[NU[s, i] for i in COUPLES] for s in COUPLE_SPECIES], float)
+    assert np.all(c0 > 0)
+    scale = np.maximum(k_d * c_b, np.abs(N) @ np.abs(v))
+    assert np.all(np.abs(k_d * (c_b - c0) + N @ v) <= 1e-12 * scale)
+    h = 1e-6
+    cp, _, v_p, _ = film_numpy(E + h, c_b, k_d, formal, k_e, alpha, f)
+    cm, _, v_m, _ = film_numpy(E - h, c_b, k_d, formal, k_e, alpha, f)
+    assert np.allclose(sig, (cp - cm) / (2 * h), rtol=1e-6, atol=1e-9 * np.abs(sig).max())
+    assert np.allclose(vp, (v_p - v_m) / (2 * h), rtol=1e-6, atol=1e-9 * np.abs(vp).max())
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_zero_current_at_equilibrium(feeds, formal, side):
+    """At an equilibrated bulk, Σ v_i(E_z) = 0, E_z is the couple-1 Nernst potential and c^z = c^b."""
+    k_e, alpha = _kinetics()
+    f = _inverse_thermal_voltage()
+    c_b = _bulk(feeds, side)
+    k_d = K_D * np.linspace(0.8, 1.2, len(COUPLE_SPECIES))
+    E_z = zero_current_numpy(c_b, k_d, formal, k_e, alpha, f)
+    c0, _, v, _ = film_numpy(E_z, c_b, k_d, formal, k_e, alpha, f)
+    assert abs(v.sum()) <= 1e-12 * k_e * c_b.max()
+    assert E_z == pytest.approx(_nernst(feeds[side], formal[1]), abs=1e-9)
+    assert np.allclose(c0, c_b, rtol=1e-7, atol=C_RES)
+
+
+def test_electrode_dof_and_units():
+    m = _build(finite_elements=1, electrode=True)
+    u = m.fs.cell
+    assert degrees_of_freedom(m) == 0
+    assert_units_consistent(m)
+    assert_units_equivalent(u.stack_current[0], U.A)
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_zero_current_limit(electrode_cell, feeds, formal, side):
+    """At DV_oc: i = 0 and E_z the Nernst potential at every node; outlets equal the inlets."""
+    _, zero, _ = electrode_cell
+    e_n = _nernst(feeds[side], formal[1])
+    for (sd, x), i in zero["i"].items():
+        if sd == side:
+            assert abs(i) <= 1e-8, x  # A m^-2; about 700 A m^-2 at DV
+            assert zero["E_z"][sd, x] == pytest.approx(e_n, abs=1e-12), x
+    for j, c in feeds[side].items():
+        assert zero["c_out"][side][j] == pytest.approx(_fed(c), rel=REL, abs=C_RES), j
+
+
+def test_current_regression(electrode_cell):
+    m, _, _ = electrode_cell
+    assert value(m.fs.cell.current[0]) == pytest.approx(I_NFE4, rel=1e-6)
+
+
+def test_current_and_stack_current(electrode_cell):
+    """I = w (L/nfe) Σ_n i_ox(x_n) on the uniform grid; stack current N_ST I."""
+    m, _, _ = electrode_cell
+    u = m.fs.cell
+    ox = u.oxidation_electrode
+    h = value(u.length_electrode) / NFE
+    i_sum = sum(value(b.i) for b in ox.values())
+    I = value(u.current[0])
+    assert I == pytest.approx(value(u.width_electrode) * h * i_sum, rel=1e-12)
+    assert value(u.stack_current[0]) == pytest.approx(5 * I, rel=1e-14)
+
+
+@pytest.mark.parametrize("side, sign", [("oxidation", -1), ("reduction", 1)])
+def test_electron_and_quinone_balance(electrode_cell, side, sign):
+    """F Σ_s n_s (F_out - F_in) = -N_ST I (oxidation), +N_ST I (reduction); quinone conserved."""
+    m, _, _ = electrode_cell
+    u = m.fs.cell
+    cv = getattr(u, side)
+    p_in = cv.properties[0, cv.length_domain.first()]
+    p_out = cv.properties[0, cv.length_domain.last()]
+    dF = {s: value(p_out.flow_mol_comp[s]) - value(p_in.flow_mol_comp[s]) for s in ELECTRONS}
+    F = value(Constants.faraday_constant)
+    nst_I = value(u.number_of_cells * u.current[0])
+    assert F * sum(n * dF[s] for s, n in ELECTRONS.items()) == pytest.approx(
+        sign * nst_I, rel=1e-12
+    )
+    total = sum(value(p_in.flow_mol_comp[s]) for s in ELECTRONS)
+    assert abs(sum(dF.values())) <= 1e-12 * total
+
+
+def test_slice_closure(electrode_cell):
+    """At every node: i_ox + i_red = 0 and DV = E_sep,ox - E_sep,red + i_ox R_SEP."""
+    m, _, _ = electrode_cell
+    u = m.fs.cell
+    R = value(u.resistance_separator)
+    for (t, x), ox in u.oxidation_electrode.items():
+        red = u.reduction_electrode[t, x]
+        assert value(ox.i) > 0
+        assert abs(value(ox.i + red.i)) <= 1e-12 * value(ox.i), x
+        dv = value(ox.E_sep - red.E_sep) + value(ox.i) * R
+        assert dv == pytest.approx(DV, abs=1e-12), x
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_slices(electrode_cell, side):
+    """At every node: λ > 0, x_K <= b, c^0 > 0, κ d/λ_0 = i to the quadrature error, and the
+    film at every E_k equal to film_numpy at that potential."""
+    m, _, _ = electrode_cell
+    u = m.fs.cell
+    cv = getattr(u, side)
+    k_e, alpha = value(u.k_e), value(u.alpha)
+    f = value(u.inverse_thermal_voltage)
+    E0 = {i: value(u.formal_potential[i]) for i in COUPLES}
+    b_ = value(u.felt_thickness)
+    for (t, x), b in getattr(u, f"{side}_electrode").items():
+        lam = np.array([value(b.lam[k]) for k in u.quadrature_index])
+        assert np.all(lam > 0), x
+        assert sum(w * lk for w, lk in zip(u._weights, lam, strict=True)) <= b_, x
+        assert value(b.current_felt) == pytest.approx(value(b.i), rel=1e-5), x
+        sb = cv.properties[t, x]
+        c_b = np.array([value(sb.conc_mol_phase_comp_true["Liq", s]) for s in COUPLE_SPECIES])
+        k_d = np.array([value(b.mass_transfer_coefficient[s]) for s in COUPLE_SPECIES])
+        for k in u.quadrature_index:
+            c0 = np.array([value(b.c0[k, s]) for s in COUPLE_SPECIES])
+            sig = np.array([value(b.sig[k, s]) for s in COUPLE_SPECIES])
+            c_ref, sig_ref, _, _ = film_numpy(value(b.E[k]), c_b, k_d, E0, k_e, alpha, f)
+            assert np.all(c0 > 0), (x, k)
+            assert np.allclose(c0, c_ref, rtol=1e-12, atol=0), (x, k)
+            assert np.allclose(sig, sig_ref, rtol=1e-8, atol=0), (x, k)

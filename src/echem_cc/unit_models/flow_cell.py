@@ -1,4 +1,4 @@
-r"""Steady-state electrochemical flow cell: unit scaffold (verdox_stack ``physics/cell.py``).
+r"""Steady-state electrochemical flow cell (verdox_stack ``physics/cell.py``).
 
 Port of the verdox_stack cell. Two liquid ``ControlVolume1DBlock`` s, ``oxidation`` and
 ``reduction``, run along the electrode length elec_l; in co-current flow both flow forward
@@ -189,7 +189,7 @@ def quadrature_nodes(n: int, tau_max: float, beta: float) -> list[float]:
     .. math:: \zeta(\tau) = \tau + \beta\,(1 - e^{-\tau}), \qquad
        \zeta(\tau_k) = \frac{k}{n - 1}\,\zeta(\tau_\mathrm{max}), \quad k = 0 \ldots n - 1
 
-    so the spacing at the separator is 1/(1 + β) of the deep spacing.
+    so the spacing at the separator is about 1/(1 + β) of the deep spacing.
 
     Parameters
     ----------
@@ -328,7 +328,22 @@ def zero_current_numpy(
     """Potential of zero current of the film at the bulk c_b, by Newton (start values).
 
     Σ_i v_i(E) = 0 (verdox_stack ``film.zero_current_potential``), from the Nernst potential
-    of couple 1. Arguments as :func:`film_numpy`.
+    of couple 1.
+
+    Parameters
+    ----------
+    c_b : numpy.ndarray
+        Bulk concentrations of :data:`COUPLE_SPECIES`, mol m^-3.
+    k_d : numpy.ndarray
+        Film mass-transfer coefficients D_s/δ of :data:`COUPLE_SPECIES`, m s^-1.
+    E0 : dict of int to float
+        Formal potential of each couple, V.
+    k_e : float
+        Heterogeneous rate constant, m s^-1.
+    alpha : float
+        Transfer coefficient, dimensionless.
+    f : float
+        F/(R T), V^-1.
 
     Returns
     -------
@@ -740,7 +755,7 @@ class FlowCellData(UnitModelBlockData):
         r"""Build the option-A electrode slice of one side at node (t, x) on block b.
 
         Stage 4 ``equations.md`` (approved), with the bulk c^b_s the true-species
-        concentrations of the node's state block. f = F/(R T), β = 1 - α, η_k = d e^(-τ_k).
+        concentrations of the node's state block. f = F/(R T), η_k = d e^(-τ_k).
 
         Butler-Volmer with the formal potential (Sun 2014 Eq. 5; verdox_stack
         ``couple_current``, ``kinetics.jl`` ``rate_coefficients``):
@@ -748,7 +763,7 @@ class FlowCellData(UnitModelBlockData):
         .. math::
 
            v_i = k_e e^{\alpha f (E - E^\circ_i)} c^0_{\mathrm{red}(i)}
-               - k_e e^{-\beta f (E - E^\circ_i)} c^0_{\mathrm{ox}(i)}, \qquad
+               - k_e e^{-(1 - \alpha) f (E - E^\circ_i)} c^0_{\mathrm{ox}(i)}, \qquad
            j' = F \sum_i \frac{dv_i}{dE}
 
         Film without film reactions (verdox_stack ``reacting_film.jl`` with R_s = 0), at E_z
@@ -761,7 +776,7 @@ class FlowCellData(UnitModelBlockData):
            \sum_i v_i(E_z) = 0
 
         Felt by the semi-infinite first integral of Milshtein 2017 Eq. 19 (verdox_stack
-        ``solve_felt``), G = η^2 (Â - B̂), λ = dx/dτ, with the interval rule Q_k:
+        ``solve_felt``), G = η^2 (A_hat - B_hat), λ = dx/dτ, with the interval rule Q_k:
 
         .. math::
 
@@ -1016,7 +1031,7 @@ class FlowCellData(UnitModelBlockData):
         Every film and rate equation is scaled by the magnitude of its largest term, not its
         net value: the Butler-Volmer terms k_a c_red and k_c c_ox of couple 17 are up to 1e8
         times its film term (D/δ) c^b of Q(CO2)2_- (about 1e-10 mol m^-3) and cancel. Vars
-        are scaled by their values (σ by f c^0), with :func:`ELECTRODE_IPOPT_OPTIONS`
+        are scaled by their values (σ by f c^0), with :data:`ELECTRODE_IPOPT_OPTIONS`
         user-scaling. The reference current density i_ref is the felt current at
         d = :data:`CURRENT_REF_POTENTIAL` and zero current, κ d/λ.
         """
@@ -1133,7 +1148,7 @@ class FlowCellData(UnitModelBlockData):
         """Solve with the electrode equations; True if optimal with every λ > 0.
 
         λ has no bound (a barrier term stalls the square solve); the positive root of
-        2 a_v Ĝ λ^2 = κ is checked after the solve. A solve that ends with an error status
+        2 a_v G_hat λ^2 = κ is checked after the solve. A solve that ends with an error status
         counts as failed.
         """
         try:
@@ -1143,7 +1158,13 @@ class FlowCellData(UnitModelBlockData):
         return check_optimal_termination(res) and self.smallest_lam() > 0
 
     def smallest_lam(self) -> float:
-        """Return the smallest λ = dx/dτ of all electrode slices, m (positive if valid)."""
+        """Return the smallest λ = dx/dτ of all electrode slices.
+
+        Returns
+        -------
+        float
+            Smallest λ, m; positive if every slice is valid.
+        """
         return min(
             value(v)
             for side in SIDES
@@ -1180,7 +1201,7 @@ class FlowCellData(UnitModelBlockData):
 
         E_z by :func:`zero_current_numpy`, surface concentrations and σ by
         :func:`film_numpy` at E_z, and at d = 0 (Stage 4 ``equations.md``, "d -> 0"):
-        Â = j'_z, B̂ = j'_z/2, λ = (κ/(a_v j'_z))^(1/2), r_i = a_v v_i^z, i = F b Σ_i r_i.
+        A_hat = j'_z, B_hat = j'_z/2, λ = (κ/(a_v j'_z))^(1/2), r_i = a_v v_i^z, i = F b Σ_i r_i.
         """
         f, a_v, b_ = (
             value(e)
@@ -1237,12 +1258,12 @@ class FlowCellData(UnitModelBlockData):
         """Move a solved cell to the cell voltage target by continuation in DV.
 
         The first step is :data:`DV_STEP`/4; each successful step doubles the next, up to
-        :data:`DV_STEP` and below any step that failed. From the second step on, the start point is the secant predictor
-        through the last two solutions, y(DV) = y_1 + (y_1 - y_0) min((DV - DV_1)/(DV_1 - DV_0), 1).
-        The step limit set by a failure holds for later calls on the same unit.
-        A failed step (at most :data:`CONTINUATION_MAX_ITER` iterations and
-        :data:`CONTINUATION_MAX_CPU_TIME`) is undone and
-        halved, up to :data:`MAX_HALVINGS` times in all.
+        :data:`DV_STEP` and below any step that failed. From the second step on, the start
+        point is the secant predictor through the last two solutions,
+        y(DV) = y_1 + (y_1 - y_0) min((DV - DV_1)/(DV_1 - DV_0), 1). The step limit set by a
+        failure holds for later calls on the same unit. A failed step (at most
+        :data:`CONTINUATION_MAX_ITER` iterations and :data:`CONTINUATION_MAX_CPU_TIME`) is
+        undone and halved, up to :data:`MAX_HALVINGS` times in all.
 
         Parameters
         ----------
